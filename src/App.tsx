@@ -71,6 +71,7 @@ import {
   subscribePosOrders,
   subscribeProducts,
   subscribeStoreProfile,
+  syncActiveStaffUidsToStoreAndProducts,
   syncFirebaseUserProfile,
   syncProductsBatchToFirestore,
   updatePosOrderStatusInFirestore,
@@ -459,8 +460,17 @@ export default function App() {
           unsubscribers.push(
             subscribeManagedUsers(true, (fbUsers) => {
               if (!active) return;
-              setUsers(fbUsers);
-              setFirestoreStaffUids(fbUsers.map((u) => u.id));
+              const prioritized = [...fbUsers].sort((a, b) => {
+                if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+                return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+              });
+              const activeIds = prioritized.filter((u) => u.isActive).map((u) => u.id);
+              setUsers(prioritized);
+              setFirestoreStaffUids(activeIds.slice(0, 20));
+              void syncActiveStaffUidsToStoreAndProducts(
+                latestStoreRef.current && firestoreOwnerUid ? firestoreOwnerUid : firebaseUser.uid,
+                activeIds
+              );
             })
           );
 
@@ -484,8 +494,13 @@ export default function App() {
         setIsResolvingProfile(false);
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('auth/email-not-verified')) {
+          const isGoogleAccount = activeAuthUser.providerData.some(
+            (p) => p.providerId === 'google.com'
+          );
           setAuthError(
-            'Email Google Anda belum terverifikasi. Gunakan akun Google dengan email terverifikasi untuk masuk.'
+            isGoogleAccount
+              ? 'Email akun Google Anda belum terverifikasi. Gunakan akun Google dengan email terverifikasi.'
+              : 'Email akun Anda belum terverifikasi. Klik link verifikasi di inbox/spam email Anda lalu tekan tombol verifikasi di bawah.'
           );
         } else if (msg.includes('PERMISSION_DENIED') || msg.includes('permission-denied')) {
           setAuthError(

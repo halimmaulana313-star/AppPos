@@ -23,6 +23,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { sendPasswordResetEmail } from 'firebase/auth';
+import { auth } from '../lib/firebase';
 import {
   registerStaffAccountByMaster,
   updateManagedUserRoleOrStatus,
@@ -122,6 +124,8 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [formIsActive, setFormIsActive] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isSendingReset, setIsSendingReset] = useState(false);
+  const [resetSentInfo, setResetSentInfo] = useState<string | null>(null);
 
   const [notification, setNotification] = useState<{
     type: 'warning' | 'success';
@@ -225,7 +229,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       `Nama: ${createdCredentials.name}`,
       `Email: ${createdCredentials.email}`,
       `Password Awal: ${createdCredentials.password}`,
-      'Catatan: Klik link verifikasi di email terlebih dahulu sebelum login dengan Email & Password.',
+      createdCredentials.role === 'cashier'
+        ? 'Cara Masuk: Buka menu Login Kasir -> masukkan Email & Password di atas.'
+        : 'Catatan: Klik link verifikasi di email terlebih dahulu sebelum login dengan Email & Password.',
     ].join('\n');
     try {
       await navigator.clipboard.writeText(text);
@@ -243,6 +249,28 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     setFormRole(user.role);
     setFormIsActive(user.isActive);
     setFormError(null);
+    setResetSentInfo(null);
+  };
+
+  const handleSendPasswordReset = async () => {
+    if (!editingUser || !editingUser.email) return;
+    setFormError(null);
+    setResetSentInfo(null);
+    setIsSendingReset(true);
+    try {
+      await sendPasswordResetEmail(auth, editingUser.email.trim().toLowerCase());
+      setResetSentInfo(
+        `Link reset password dikirim ke ${editingUser.email}. Periksa inbox atau folder Spam.`
+      );
+      sounds.playItemBeep();
+    } catch {
+      setFormError(
+        'Gagal mengirim email reset password. Pastikan metode Email/Password aktif di Firebase Auth dan email valid.'
+      );
+      sounds.playError();
+    } finally {
+      setIsSendingReset(false);
+    }
   };
 
   const handleSaveUser = async (e: React.FormEvent) => {
@@ -391,9 +419,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                   {createdCredentials.name}
                 </h4>
                 <p className="text-xs text-emerald-800 mt-0.5 leading-relaxed">
-                  {createdCredentials.verificationEmailSent
-                    ? `Email verifikasi telah dikirim ke ${createdCredentials.email}. Minta staf mengklik link verifikasi di inbox/spam sebelum login dengan Email & Password.`
-                    : `Akun dibuat. Minta staf menekan "Kirim Ulang Email Verifikasi" di layar login saat pertama kali masuk dengan Email & Password.`}
+                  {createdCredentials.role === 'cashier'
+                    ? `Kasir sudah dapat langsung masuk menggunakan Email & Password di atas pada tab Kasir tanpa perlu menunggu verifikasi email.`
+                    : createdCredentials.verificationEmailSent
+                      ? `Email verifikasi telah dikirim ke ${createdCredentials.email}. Minta Master baru mengklik link verifikasi di inbox/spam sebelum login dengan Email & Password.`
+                      : `Akun Master dibuat. Minta pengguna menekan "Kirim Ulang Link Verifikasi" saat pertama kali masuk dengan Email & Password.`}
                 </p>
               </div>
             </div>
@@ -807,23 +837,40 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 </button>
               </div>
 
+              {resetSentInfo && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>{resetSentInfo}</span>
+                </div>
+              )}
+
               {/* Actions */}
-              <div className="pt-4 border-t border-slate-200 flex justify-end gap-3">
+              <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
-                  disabled={isSaving}
-                  onClick={() => setEditingUser(null)}
-                  className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 font-semibold text-xs hover:bg-slate-50"
+                  disabled={isSendingReset || isSaving}
+                  onClick={() => void handleSendPasswordReset()}
+                  className="px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs disabled:opacity-60 cursor-pointer"
                 >
-                  Batal
+                  {isSendingReset ? 'Mengirim...' : 'Kirim Email Reset Password'}
                 </button>
-                <button
-                  type="submit"
-                  disabled={isSaving}
-                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 disabled:opacity-60"
-                >
-                  {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
-                </button>
+                <div className="flex items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    disabled={isSaving}
+                    onClick={() => setEditingUser(null)}
+                    className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 font-semibold text-xs hover:bg-slate-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSaving}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-600/20 disabled:opacity-60"
+                  >
+                    {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -1010,7 +1057,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
               <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-900 leading-relaxed flex items-start gap-2">
                 <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
                 <span>
-                  Link verifikasi email akan dikirim otomatis ke alamat email staf. Staf perlu mengklik link tersebut satu kali sebelum login menggunakan Email &amp; Password (atau bisa langsung masuk dengan Google jika memakai Gmail yang sama).
+                  Akun <strong>Kasir</strong> yang dibuat di sini dapat langsung dipakai masuk menggunakan <strong>Email &amp; Password</strong> di tab Kasir tanpa menunggu verifikasi email. (Untuk peran Master tambahan, email tetap harus terverifikasi atau menggunakan Google Sign-In).
                 </span>
               </div>
 

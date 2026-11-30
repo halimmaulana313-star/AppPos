@@ -27,6 +27,17 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isActiveProvisionedCashier() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'cashier' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true;
+    }
+
+    function isAuthorizedOperator() {
+      return isVerifiedEmail() || isActiveProvisionedCashier();
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -339,7 +350,7 @@ service cloud.firestore {
           (request.auth.uid == userId && isVerifiedBootstrapAdmin()) ||
           isAdmin()
         );
-      allow update: if isVerifiedEmail() && isValidId(userId) &&
+      allow update: if isSignedIn() && isValidId(userId) &&
         isValidUserProfile(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
@@ -354,7 +365,8 @@ service cloud.firestore {
             incoming().role == existing().role &&
             incoming().isActive == existing().isActive &&
             incoming().email == existing().email &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'phone', 'lastLoginAt', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'phone', 'lastLoginAt', 'updatedAt']) &&
+            isAuthorizedOperator()
           )
         );
       allow delete: if isVerifiedEmail() && isValidId(userId) && userId != request.auth.uid && isAdmin();
@@ -364,6 +376,7 @@ service cloud.firestore {
     match /stores/{storeId} {
       allow get: if isSignedIn() && isValidId(storeId) && (
         isAdmin() ||
+        isActiveProvisionedCashier() ||
         (resource != null && (
           existing().ownerUid == request.auth.uid ||
           (existing().staffUids is list && request.auth.uid in existing().staffUids)
@@ -420,7 +433,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         isAdmin();
-      allow update: if isVerifiedEmail() && isValidId(productId) &&
+      allow update: if isSignedIn() && isValidId(productId) &&
         isValidProduct(incoming()) &&
         incoming().id == existing().id &&
         incoming().ownerUid == existing().ownerUid &&
@@ -439,7 +452,8 @@ service cloud.firestore {
             incoming().stock >= 0 &&
             incoming().stock <= existing().stock &&
             existing().staffUids is list &&
-            request.auth.uid in existing().staffUids
+            request.auth.uid in existing().staffUids &&
+            isAuthorizedOperator()
           )
         );
       allow delete: if isVerifiedEmail() && isValidId(productId) && isAdmin();
@@ -461,12 +475,13 @@ service cloud.firestore {
         resource.data.cashierUid == request.auth.uid ||
         request.auth.uid in resource.data.staffUids
       );
-      allow create: if isVerifiedEmail() && isValidId(orderId) &&
+      allow create: if isSignedIn() && isValidId(orderId) &&
         isValidPosOrder(incoming()) &&
         incoming().id == orderId &&
         incoming().cashierUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        isAuthorizedOperator() &&
         (
           isAdmin() ||
           (
@@ -505,12 +520,13 @@ service cloud.firestore {
           resource.data.cashierUid == request.auth.uid ||
           request.auth.uid in resource.data.staffUids
         );
-        allow create: if isVerifiedEmail() && isValidId(orderId) && isValidId(itemId) &&
+        allow create: if isSignedIn() && isValidId(orderId) && isValidId(itemId) &&
           isValidOrderLineItem(incoming()) &&
           incoming().id == itemId &&
           incoming().orderId == orderId &&
           incoming().cashierUid == request.auth.uid &&
           incoming().createdAt == request.time &&
+          isAuthorizedOperator() &&
           existsAfter(/databases/$(database)/documents/posOrders/$(orderId)) &&
           getAfter(/databases/$(database)/documents/posOrders/$(orderId)).data.cashierUid == request.auth.uid;
         allow update: if false;
@@ -534,12 +550,13 @@ service cloud.firestore {
         resource.data.cashierUid == request.auth.uid ||
         request.auth.uid in resource.data.staffUids
       );
-      allow create: if isVerifiedEmail() && isValidId(closingId) &&
+      allow create: if isSignedIn() && isValidId(closingId) &&
         isValidCashierClosing(incoming()) &&
         incoming().id == closingId &&
         incoming().cashierUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        isAuthorizedOperator() &&
         (
           isAdmin() ||
           (

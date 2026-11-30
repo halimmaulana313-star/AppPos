@@ -56,7 +56,8 @@ function mapFirebaseAuthError(err: unknown): { message: string | null; suggestSi
     combined.includes('user-not-found')
   ) {
     return {
-      message: 'Email atau password salah, atau akun belum didaftarkan.',
+      message:
+        'Email atau password salah. Pastikan sesuai dengan akun yang didaftarkan Master atau klik Daftar jika belum memiliki akun.',
       suggestSignup: true,
     };
   }
@@ -154,7 +155,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   });
 
-  const [showCashierEmailForm, setShowCashierEmailForm] = useState<boolean>(false);
+  const [showCashierEmailForm, setShowCashierEmailForm] = useState<boolean>(true);
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState<string>(() => {
     try {

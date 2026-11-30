@@ -107,10 +107,6 @@ const inFlightProfileSyncs = new Map<string, Promise<AppUser>>();
  * Deduplicated per UID so concurrent auth triggers never race on create/update.
  */
 export async function syncFirebaseUserProfile(firebaseUser: User): Promise<AppUser> {
-  if (!firebaseUser.emailVerified) {
-    throw new Error('auth/email-not-verified');
-  }
-
   const uid = sanitizeFirestoreId(firebaseUser.uid, 'usr');
   const existingTask = inFlightProfileSyncs.get(uid);
   if (existingTask) {
@@ -136,6 +132,10 @@ export async function syncFirebaseUserProfile(firebaseUser: User): Promise<AppUs
     }
 
     if (!existingSnap.exists()) {
+      if (!firebaseUser.emailVerified) {
+        throw new Error('auth/email-not-verified');
+      }
+
       const role: UserRole = isBootstrap ? 'master' : 'cashier';
       const payload: Record<string, unknown> = {
         uid,
@@ -190,6 +190,31 @@ export async function syncFirebaseUserProfile(firebaseUser: User): Promise<AppUs
       (typeof data.displayName === 'string' && data.displayName.trim()) || displayName,
       100
     );
+    const createdAtIso =
+      data.createdAt instanceof Timestamp
+        ? data.createdAt.toDate().toISOString()
+        : new Date().toISOString();
+
+    if (!isActive) {
+      return {
+        id: uid,
+        name: clipString(data.displayName || displayName, 100),
+        email: clipString(data.email || email, 200),
+        role: existingRole,
+        phone: optionalClipString(data.phone, 32),
+        isActive: false,
+        createdAt: createdAtIso,
+        lastLogin:
+          data.lastLoginAt instanceof Timestamp
+            ? data.lastLoginAt.toDate().toISOString()
+            : undefined,
+      };
+    }
+
+    // Master/Admin roles always require verified email; Master-provisioned active cashiers may operate directly
+    if (existingRole === 'master' && !firebaseUser.emailVerified) {
+      throw new Error('auth/email-not-verified');
+    }
 
     const updatePayload: Record<string, unknown> = {
       displayName: resolvedDisplayName,
@@ -226,11 +251,6 @@ export async function syncFirebaseUserProfile(firebaseUser: User): Promise<AppUs
         handleFirestoreError(err, OperationType.WRITE, adminPath);
       }
     }
-
-    const createdAtIso =
-      data.createdAt instanceof Timestamp
-        ? data.createdAt.toDate().toISOString()
-        : new Date().toISOString();
 
     return {
       id: uid,
@@ -647,55 +667,18 @@ export async function deletePosOrderFromFirestore(orderId: string): Promise<void
 }
 
 export function subscribeStoreProfile(
-  uid: string,
-  isBootstrap: boolean,
+  _uid: string,
+  _isBootstrap: boolean,
   onStoreData: (
     storeData: Partial<StoreProfile> & { ownerUid?: string; staffUids?: string[] }
   ) => void
 ): () => void {
-  if (isBootstrap) {
-    const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
-    return onSnapshot(
-      storeRef,
-      (snap) => {
-        if (!snap.exists()) return;
-        const d = snap.data();
-        onStoreData({
-          ownerUid: d.ownerUid,
-          staffUids: Array.isArray(d.staffUids) ? (d.staffUids as string[]) : undefined,
-          storeName: d.storeName,
-          tagline: d.tagline,
-          address: d.address,
-          phone: d.phone,
-          instagram: d.instagram,
-          wifiName: d.wifiName,
-          wifiPassword: d.wifiPassword,
-          footerNote: d.footerNote,
-          logoUrl: sanitizeSafeImageUrl(d.logoUrl, { allowPresetSvg: true, maxLength: 350000 }),
-          qrisImageUrl: sanitizeSafeImageUrl(d.qrisImageUrl, { allowPresetSvg: false, maxLength: 350000 }),
-          qrisMerchantName: d.qrisMerchantName,
-          qrisNmid: d.qrisNmid,
-          enableTax: d.enableTax,
-          taxPercentage: d.taxPercentage,
-          enableServiceCharge: d.enableServiceCharge,
-          serviceChargePercentage: d.serviceChargePercentage,
-          lowStockThreshold: d.lowStockThreshold,
-          currency: d.currency,
-          receiptTexts: sanitizeReceiptTexts(d.receiptTexts),
-        });
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, `stores/${DEFAULT_STORE_DOC_ID}`);
-      }
-    );
-  }
-
-  const q = query(collection(db, 'stores'), where('staffUids', 'array-contains', uid));
+  const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
   return onSnapshot(
-    q,
-    (snapshot) => {
-      if (snapshot.empty) return;
-      const d = snapshot.docs[0].data();
+    storeRef,
+    (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data();
       onStoreData({
         ownerUid: d.ownerUid,
         staffUids: Array.isArray(d.staffUids) ? (d.staffUids as string[]) : undefined,
@@ -721,7 +704,7 @@ export function subscribeStoreProfile(
       });
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'stores');
+      handleFirestoreError(error, OperationType.GET, `stores/${DEFAULT_STORE_DOC_ID}`);
     }
   );
 }
@@ -1045,29 +1028,8 @@ export async function registerStaffAccountByMaster(
     }
   }
 
-  // Ensure default store's staffUids immediately includes the new staff UID
-  try {
-    const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
-    const storeSnap = await getDoc(storeRef);
-    if (storeSnap.exists()) {
-      const storeData = storeSnap.data();
-      const existingStaff = Array.isArray(storeData.staffUids)
-        ? (storeData.staffUids as string[])
-        : [];
-      if (!existingStaff.includes(newUid) && existingStaff.length < 20) {
-        const nextStaff = buildStaffUids(storeData.ownerUid || safeAdminUid, [
-          ...existingStaff,
-          newUid,
-        ]);
-        await updateDoc(storeRef, {
-          staffUids: nextStaff,
-          updatedAt: serverTimestamp(),
-        });
-      }
-    }
-  } catch {
-    // Best-effort; App.tsx also syncs staffUids on users update
-  }
+  // Ensure default store & all products immediately include the new staff UID in staffUids
+  await syncActiveStaffUidsToStoreAndProducts(safeAdminUid, [newUid]);
 
   return {
     user: {
@@ -1081,6 +1043,70 @@ export async function registerStaffAccountByMaster(
     },
     verificationEmailSent,
   };
+}
+
+export async function syncActiveStaffUidsToStoreAndProducts(
+  ownerUid: string,
+  staffUids: string[]
+): Promise<void> {
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid, 'usr');
+  const actorUid = sanitizeFirestoreId(auth.currentUser?.uid || safeOwnerUid, 'usr');
+  const isBootstrapActor = isBootstrapAdminUser(auth.currentUser);
+
+  try {
+    const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
+    const storeSnap = await getDoc(storeRef);
+    let resolvedOwnerUid = safeOwnerUid;
+    let existingStoreStaff: string[] = [];
+    if (storeSnap.exists()) {
+      const storeData = storeSnap.data();
+      resolvedOwnerUid = sanitizeFirestoreId(storeData.ownerUid || safeOwnerUid, 'usr');
+      existingStoreStaff = Array.isArray(storeData.staffUids)
+        ? (storeData.staffUids as string[])
+        : [];
+      const desiredStoreStaff = buildStaffUids(resolvedOwnerUid, [
+        ...staffUids,
+        ...existingStoreStaff,
+      ]);
+      const needsStoreUpdate =
+        desiredStoreStaff.length !== existingStoreStaff.length ||
+        desiredStoreStaff.some((u, idx) => existingStoreStaff[idx] !== u);
+      if (needsStoreUpdate) {
+        await updateDoc(storeRef, {
+          staffUids: desiredStoreStaff,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const desiredStaff = buildStaffUids(resolvedOwnerUid, [
+      actorUid,
+      ...staffUids,
+      ...existingStoreStaff,
+    ]);
+    const prodQuery = isBootstrapActor
+      ? collection(db, 'products')
+      : query(collection(db, 'products'), where('staffUids', 'array-contains', actorUid));
+    const prodSnap = await getDocs(prodQuery);
+    const docsNeedingUpdate = prodSnap.docs.filter((d) => {
+      const cur = Array.isArray(d.data().staffUids) ? (d.data().staffUids as string[]) : [];
+      return desiredStaff.some((u) => !cur.includes(u));
+    });
+
+    for (let i = 0; i < docsNeedingUpdate.length; i += 400) {
+      const chunk = docsNeedingUpdate.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const d of chunk) {
+        batch.update(d.ref, {
+          staffUids: desiredStaff,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch {
+    // Best-effort background sync
+  }
 }
 
 export async function saveCashierClosingToFirestore(

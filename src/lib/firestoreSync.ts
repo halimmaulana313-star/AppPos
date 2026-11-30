@@ -313,12 +313,15 @@ export function subscribeCurrentUserProfile(
 }
 
 /**
- * Seeds initial store/products only when Firestore collections are genuinely empty.
+ * Seeds initial store, products, and (when genuinely empty) initial orders/closings
+ * so Master's initial data is persisted in Firestore and balanced for all cashiers.
  */
 export async function seedInitialStoreAndProductsIfEmpty(
   ownerUid: string,
   store: StoreProfile,
-  products: Product[]
+  products: Product[],
+  initialOrders: Order[] = [],
+  initialClosings: CashierClosing[] = []
 ): Promise<void> {
   const safeOwnerUid = sanitizeFirestoreId(ownerUid, 'usr');
   const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
@@ -326,8 +329,13 @@ export async function seedInitialStoreAndProductsIfEmpty(
     handleFirestoreError(err, OperationType.GET, `stores/${DEFAULT_STORE_DOC_ID}`)
   );
 
+  const existingStaff =
+    storeSnap.exists() && Array.isArray(storeSnap.data().staffUids)
+      ? (storeSnap.data().staffUids as string[])
+      : [safeOwnerUid];
+
   if (!storeSnap.exists()) {
-    await upsertStoreInFirestore(store, safeOwnerUid, [safeOwnerUid]);
+    await upsertStoreInFirestore(store, safeOwnerUid, existingStaff);
   }
 
   const productsCheck = await getDocs(query(collection(db, 'products'), limit(1))).catch((err) =>
@@ -335,7 +343,32 @@ export async function seedInitialStoreAndProductsIfEmpty(
   );
 
   if (productsCheck.empty && products.length > 0) {
-    await syncProductsBatchToFirestore(products, safeOwnerUid, [safeOwnerUid]);
+    await syncProductsBatchToFirestore(products, safeOwnerUid, existingStaff);
+  }
+
+  if (initialOrders.length > 0) {
+    const ordersCheck = await getDocs(query(collection(db, 'posOrders'), limit(1))).catch((err) =>
+      handleFirestoreError(err, OperationType.LIST, 'posOrders')
+    );
+    if (ordersCheck.empty) {
+      await syncOrdersBatchToFirestore(initialOrders, safeOwnerUid, existingStaff, false);
+    }
+  }
+
+  if (initialClosings.length > 0) {
+    const closingsCheck = await getDocs(
+      query(collection(db, 'cashierClosings'), limit(1))
+    ).catch((err) => handleFirestoreError(err, OperationType.LIST, 'cashierClosings'));
+    if (closingsCheck.empty) {
+      for (const closing of initialClosings) {
+        await saveCashierClosingToFirestore(
+          closing,
+          safeOwnerUid,
+          closing.cashierUid || safeOwnerUid,
+          existingStaff
+        );
+      }
+    }
   }
 }
 
@@ -448,8 +481,7 @@ export async function syncProductsBatchToFirestore(
     }
   })();
 
-  const batch = writeBatch(db);
-  let opsCount = 0;
+  const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
 
   for (const product of products) {
     const productId = sanitizeFirestoreId(product.id, 'prod');
@@ -473,31 +505,36 @@ export async function syncProductsBatchToFirestore(
     if (color !== undefined) commonFields.color = color;
 
     if (existingDocs.has(productId)) {
-      batch.update(docRef, {
-        ...commonFields,
-        ...(image === undefined ? { image: deleteField() } : {}),
-      });
+      ops.push((batch) =>
+        batch.update(docRef, {
+          ...commonFields,
+          ...(image === undefined ? { image: deleteField() } : {}),
+        })
+      );
     } else {
-      batch.set(docRef, {
-        id: productId,
-        ownerUid: actorUid,
-        ...commonFields,
-        createdAt: serverTimestamp(),
-      });
+      ops.push((batch) =>
+        batch.set(docRef, {
+          id: productId,
+          ownerUid: actorUid,
+          ...commonFields,
+          createdAt: serverTimestamp(),
+        })
+      );
     }
-    opsCount += 1;
   }
 
   // Delete products removed from catalog
   const currentIds = new Set(products.map((p) => sanitizeFirestoreId(p.id, 'prod')));
   for (const existingId of existingDocs) {
     if (!currentIds.has(existingId)) {
-      batch.delete(doc(db, 'products', existingId));
-      opsCount += 1;
+      ops.push((batch) => batch.delete(doc(db, 'products', existingId)));
     }
   }
 
-  if (opsCount > 0) {
+  for (let i = 0; i < ops.length; i += 400) {
+    const chunk = ops.slice(i, i + 400);
+    const batch = writeBatch(db);
+    chunk.forEach((apply) => apply(batch));
     try {
       await batch.commit();
     } catch (err) {
@@ -620,6 +657,50 @@ export async function savePosOrderToFirestore(
   }
 }
 
+/**
+ * Persists a batch of orders from Master (e.g. initial seed, backup restore, or data reset)
+ * into Firestore so Cashiers immediately stay balanced with Master.
+ */
+export async function syncOrdersBatchToFirestore(
+  orders: Order[],
+  ownerUid: string,
+  staffUids: string[] = [],
+  replaceMissing = false
+): Promise<void> {
+  const safeOwnerUid = sanitizeFirestoreId(ownerUid, 'usr');
+  const actorUid = sanitizeFirestoreId(auth.currentUser?.uid || safeOwnerUid, 'usr');
+  const isBootstrapActor = isBootstrapAdminUser(auth.currentUser);
+
+  const existingOrderIds = await (async () => {
+    try {
+      const q = isBootstrapActor
+        ? collection(db, 'posOrders')
+        : query(collection(db, 'posOrders'), where('staffUids', 'array-contains', actorUid));
+      const snap = await getDocs(q);
+      return new Set(snap.docs.map((d) => d.id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'posOrders');
+    }
+  })();
+
+  const targetIds = new Set<string>();
+  for (const order of orders) {
+    const orderId = sanitizeFirestoreId(order.id, 'ORD');
+    targetIds.add(orderId);
+    if (!existingOrderIds.has(orderId)) {
+      await savePosOrderToFirestore(order, safeOwnerUid, actorUid, staffUids);
+    }
+  }
+
+  if (replaceMissing) {
+    for (const existingId of existingOrderIds) {
+      if (!targetIds.has(existingId)) {
+        await deletePosOrderFromFirestore(existingId);
+      }
+    }
+  }
+}
+
 export async function updatePosOrderStatusInFirestore(
   orderId: string,
   status: 'completed' | 'cancelled' | 'refunded',
@@ -712,7 +793,7 @@ export function subscribeStoreProfile(
 export function subscribeProducts(
   uid: string,
   isBootstrap: boolean,
-  onProductsData: (products: Product[]) => void
+  onProductsData: (products: Product[], isFromCache: boolean) => void
 ): () => void {
   const q = isBootstrap
     ? collection(db, 'products')
@@ -721,7 +802,6 @@ export function subscribeProducts(
   return onSnapshot(
     q,
     (snapshot) => {
-      if (snapshot.empty) return;
       const list: Product[] = snapshot.docs.map((docSnap) => {
         const d = docSnap.data();
         return {
@@ -737,7 +817,7 @@ export function subscribeProducts(
           color: d.color,
         };
       });
-      onProductsData(list);
+      onProductsData(list, snapshot.metadata.fromCache);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'products');
@@ -748,14 +828,13 @@ export function subscribeProducts(
 export function subscribePosOrders(
   uid: string,
   isBootstrap: boolean,
-  isMaster: boolean,
-  onOrdersData: (orders: Order[], removedOrderIds: string[]) => void
+  _isMaster: boolean,
+  onOrdersData: (orders: Order[], removedOrderIds: string[], isFromCache: boolean) => void
 ): () => void {
+  // Both Master and Cashiers share store transactions via staffUids so balances & history always match
   const q = isBootstrap
     ? collection(db, 'posOrders')
-    : isMaster
-      ? query(collection(db, 'posOrders'), where('staffUids', 'array-contains', uid))
-      : query(collection(db, 'posOrders'), where('cashierUid', '==', uid));
+    : query(collection(db, 'posOrders'), where('staffUids', 'array-contains', uid));
 
   return onSnapshot(
     q,
@@ -765,8 +844,6 @@ export function subscribePosOrders(
         .filter((change) => change.type === 'removed')
         .map((change) => change.doc.id);
 
-      if (snapshot.empty && removedIds.length === 0) return;
-
       const hydrated: Order[] = await Promise.all(
         snapshot.docs.map(async (orderDoc) => {
           const d = orderDoc.data();
@@ -774,15 +851,10 @@ export function subscribePosOrders(
           try {
             const itemsQuery = isBootstrap
               ? collection(db, 'posOrders', orderDoc.id, 'items')
-              : isMaster
-                ? query(
-                    collection(db, 'posOrders', orderDoc.id, 'items'),
-                    where('staffUids', 'array-contains', uid)
-                  )
-                : query(
-                    collection(db, 'posOrders', orderDoc.id, 'items'),
-                    where('cashierUid', '==', uid)
-                  );
+              : query(
+                  collection(db, 'posOrders', orderDoc.id, 'items'),
+                  where('staffUids', 'array-contains', uid)
+                );
             const itemsSnap = await getDocs(itemsQuery);
             items = itemsSnap.docs.map((itemDoc) => {
               const idata = itemDoc.data();
@@ -838,7 +910,7 @@ export function subscribePosOrders(
       hydrated.sort(
         (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
       );
-      onOrdersData(hydrated, removedIds);
+      onOrdersData(hydrated, removedIds, snapshot.metadata.fromCache);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'posOrders');
@@ -1084,21 +1156,111 @@ export async function syncActiveStaffUidsToStoreAndProducts(
       ...staffUids,
       ...existingStoreStaff,
     ]);
+
+    // 1. Sync products staffUids
     const prodQuery = isBootstrapActor
       ? collection(db, 'products')
       : query(collection(db, 'products'), where('staffUids', 'array-contains', actorUid));
     const prodSnap = await getDocs(prodQuery);
-    const docsNeedingUpdate = prodSnap.docs.filter((d) => {
+    const productsNeedingUpdate = prodSnap.docs.filter((d) => {
       const cur = Array.isArray(d.data().staffUids) ? (d.data().staffUids as string[]) : [];
       return desiredStaff.some((u) => !cur.includes(u));
     });
 
-    for (let i = 0; i < docsNeedingUpdate.length; i += 400) {
-      const chunk = docsNeedingUpdate.slice(i, i + 400);
+    for (let i = 0; i < productsNeedingUpdate.length; i += 400) {
+      const chunk = productsNeedingUpdate.slice(i, i + 400);
       const batch = writeBatch(db);
       for (const d of chunk) {
         batch.update(d.ref, {
           staffUids: desiredStaff,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    // 2. Sync posOrders & their items subcollections so Cashiers balance 100% with Master
+    const ordersQuery = isBootstrapActor
+      ? collection(db, 'posOrders')
+      : query(collection(db, 'posOrders'), where('staffUids', 'array-contains', actorUid));
+    const ordersSnap = await getDocs(ordersQuery);
+    const orderDocsNeedingUpdate = ordersSnap.docs.filter((d) => {
+      const data = d.data();
+      const cur = Array.isArray(data.staffUids) ? (data.staffUids as string[]) : [];
+      const target = buildStaffUids(resolvedOwnerUid, [
+        typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+        ...desiredStaff,
+      ]);
+      return target.some((u) => !cur.includes(u));
+    });
+
+    for (let i = 0; i < orderDocsNeedingUpdate.length; i += 400) {
+      const chunk = orderDocsNeedingUpdate.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const d of chunk) {
+        const data = d.data();
+        const target = buildStaffUids(resolvedOwnerUid, [
+          typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+          ...desiredStaff,
+        ]);
+        batch.update(d.ref, {
+          staffUids: target,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    // Sync items subcollections for orders that lacked staffUids
+    for (const orderDoc of orderDocsNeedingUpdate) {
+      const orderData = orderDoc.data();
+      const target = buildStaffUids(resolvedOwnerUid, [
+        typeof orderData.cashierUid === 'string' ? orderData.cashierUid : actorUid,
+        ...desiredStaff,
+      ]);
+      const itemsSnap = await getDocs(collection(db, 'posOrders', orderDoc.id, 'items'));
+      const itemsNeedingUpdate = itemsSnap.docs.filter((itemDoc) => {
+        const cur = Array.isArray(itemDoc.data().staffUids)
+          ? (itemDoc.data().staffUids as string[])
+          : [];
+        return target.some((u) => !cur.includes(u));
+      });
+      for (let i = 0; i < itemsNeedingUpdate.length; i += 400) {
+        const chunk = itemsNeedingUpdate.slice(i, i + 400);
+        const batch = writeBatch(db);
+        for (const itemDoc of chunk) {
+          batch.update(itemDoc.ref, { staffUids: target });
+        }
+        await batch.commit();
+      }
+    }
+
+    // 3. Sync cashierClosings staffUids so closing archive & daily reconciliation balance
+    const closingsQuery = isBootstrapActor
+      ? collection(db, 'cashierClosings')
+      : query(collection(db, 'cashierClosings'), where('staffUids', 'array-contains', actorUid));
+    const closingsSnap = await getDocs(closingsQuery);
+    const closingsNeedingUpdate = closingsSnap.docs.filter((d) => {
+      const data = d.data();
+      const cur = Array.isArray(data.staffUids) ? (data.staffUids as string[]) : [];
+      const target = buildStaffUids(resolvedOwnerUid, [
+        typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+        ...desiredStaff,
+      ]);
+      return target.some((u) => !cur.includes(u));
+    });
+
+    for (let i = 0; i < closingsNeedingUpdate.length; i += 400) {
+      const chunk = closingsNeedingUpdate.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const d of chunk) {
+        const data = d.data();
+        const target = buildStaffUids(resolvedOwnerUid, [
+          typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+          ...desiredStaff,
+        ]);
+        batch.update(d.ref, {
+          staffUids: target,
           updatedAt: serverTimestamp(),
         });
       }
@@ -1181,14 +1343,13 @@ export async function deleteCashierClosingFromFirestore(closingId: string): Prom
 export function subscribeCashierClosings(
   uid: string,
   isBootstrap: boolean,
-  isMaster: boolean,
-  onClosingsData: (closings: CashierClosing[], removedClosingIds: string[]) => void
+  _isMaster: boolean,
+  onClosingsData: (closings: CashierClosing[], removedClosingIds: string[], isFromCache: boolean) => void
 ): () => void {
+  // Both Master and Cashiers share store closings via staffUids so closing archive always matches
   const q = isBootstrap
     ? collection(db, 'cashierClosings')
-    : isMaster
-      ? query(collection(db, 'cashierClosings'), where('staffUids', 'array-contains', uid))
-      : query(collection(db, 'cashierClosings'), where('cashierUid', '==', uid));
+    : query(collection(db, 'cashierClosings'), where('staffUids', 'array-contains', uid));
 
   return onSnapshot(
     q,
@@ -1197,8 +1358,6 @@ export function subscribeCashierClosings(
         .docChanges()
         .filter((change) => change.type === 'removed')
         .map((change) => change.doc.id);
-
-      if (snapshot.empty && removedIds.length === 0) return;
 
       const list: CashierClosing[] = snapshot.docs.map((docSnap) => {
         const d = docSnap.data();
@@ -1234,7 +1393,7 @@ export function subscribeCashierClosings(
       list.sort(
         (a, b) => new Date(b.closedAt).getTime() - new Date(a.closedAt).getTime()
       );
-      onClosingsData(list, removedIds);
+      onClosingsData(list, removedIds, snapshot.metadata.fromCache);
     },
     (error) => {
       handleFirestoreError(error, OperationType.LIST, 'cashierClosings');

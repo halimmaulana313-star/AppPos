@@ -73,6 +73,7 @@ import {
   subscribeStoreProfile,
   syncActiveStaffUidsToStoreAndProducts,
   syncFirebaseUserProfile,
+  syncOrdersBatchToFirestore,
   syncProductsBatchToFirestore,
   updatePosOrderStatusInFirestore,
   upsertStoreInFirestore,
@@ -83,6 +84,7 @@ const STORAGE_KEY_PRODUCTS = 'kasirku_products_v1';
 const STORAGE_KEY_ORDERS = 'kasirku_orders_v1';
 const STORAGE_KEY_PRINTER = 'kasirku_printer_v1';
 const STORAGE_KEY_CLOSINGS = 'kasirku_closings_v1';
+const STORAGE_KEY_ACTIVE_UID = 'kasirku_active_uid_v1';
 
 export default function App() {
   const { firebaseUser, authReady, reloadAuthUser, signOutFirebase } = useFirebase();
@@ -130,12 +132,12 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY_ORDERS);
       if (saved) {
         const parsed = safeJsonParse<unknown>(saved);
-        if (parsed) return sanitizeOrderList(parsed, getInitialOrders());
+        if (parsed) return sanitizeOrderList(parsed, []);
       }
     } catch {
       // ignore
     }
-    return getInitialOrders();
+    return [];
   });
 
   const [printerConfig, setPrinterConfig] = useState<PrinterConfig>(() => {
@@ -168,6 +170,10 @@ export default function App() {
   latestStoreRef.current = store;
   const latestProductsRef = useRef<Product[]>(products);
   latestProductsRef.current = products;
+  const latestOrdersRef = useRef<Order[]>(orders);
+  latestOrdersRef.current = orders;
+  const latestClosingsRef = useRef<CashierClosing[]>(cashierClosings);
+  latestClosingsRef.current = cashierClosings;
 
   // Bluetooth Manager State
   const [printerState, setPrinterState] = useState<BluetoothPrinterState>(
@@ -286,12 +292,18 @@ export default function App() {
 
   const [firestoreOwnerUid, setFirestoreOwnerUid] = useState<string | null>(null);
   const [firestoreStaffUids, setFirestoreStaffUids] = useState<string[]>([]);
+  const firestoreOwnerUidRef = useRef<string | null>(null);
+  firestoreOwnerUidRef.current = firestoreOwnerUid;
+  const firestoreStaffUidsRef = useRef<string[]>([]);
+  firestoreStaffUidsRef.current = firestoreStaffUids;
   const [isFirestoreReady, setIsFirestoreReady] = useState<boolean>(false);
   const skipNextFirestoreStorePushRef = useRef<boolean>(false);
   const skipNextFirestoreProductsPushRef = useRef<boolean>(false);
   const isCompletingOrderRef = useRef<boolean>(false);
   const deletedOrderIdsRef = useRef<Set<string>>(new Set());
   const deletedClosingIdsRef = useRef<Set<string>>(new Set());
+  const pendingOrderIdsRef = useRef<Set<string>>(new Set());
+  const pendingClosingIdsRef = useRef<Set<string>>(new Set());
 
   // Hydrate Firebase Auth user & attach Firestore real-time listeners when authenticated
   useEffect(() => {
@@ -305,6 +317,31 @@ export default function App() {
       setIsFirestoreReady(false);
       setIsResolvingProfile(false);
       return;
+    }
+
+    // Isolate local cache per signed-in account so switching Master <-> Cashier never leaks stale data
+    let switchedAccount = false;
+    try {
+      const prevUid = localStorage.getItem(STORAGE_KEY_ACTIVE_UID);
+      if (prevUid && prevUid !== firebaseUser.uid) {
+        switchedAccount = true;
+        localStorage.removeItem(STORAGE_KEY_ORDERS);
+        localStorage.removeItem(STORAGE_KEY_CLOSINGS);
+        localStorage.removeItem(STORAGE_KEY_PRODUCTS);
+      }
+      localStorage.setItem(STORAGE_KEY_ACTIVE_UID, firebaseUser.uid);
+    } catch {
+      // ignore storage errors
+    }
+
+    if (switchedAccount) {
+      deletedOrderIdsRef.current.clear();
+      deletedClosingIdsRef.current.clear();
+      pendingOrderIdsRef.current.clear();
+      pendingClosingIdsRef.current.clear();
+      setOrders([]);
+      setCashierClosings([]);
+      setCart([]);
     }
 
     const activeAuthUser = auth.currentUser ?? firebaseUser;
@@ -325,6 +362,12 @@ export default function App() {
           setIsResolvingProfile(false);
           void signOutFirebase();
           return;
+        }
+
+        // Non-bootstrap accounts (e.g. cashiers) should strictly hydrate orders/closings from Firestore
+        if (!isBootstrap && syncedUser.role === 'cashier') {
+          pendingOrderIdsRef.current.clear();
+          pendingClosingIdsRef.current.clear();
         }
 
         // Strict server-verified profile binding (never trust stale local storage)
@@ -359,9 +402,7 @@ export default function App() {
               setFirestoreOwnerUid(remoteStoreFields.ownerUid);
             }
             if (Array.isArray(remoteStaffUids) && remoteStaffUids.length > 0) {
-              setFirestoreStaffUids((prev) =>
-                Array.from(new Set([...prev, ...remoteStaffUids])).slice(0, 20)
-              );
+              setFirestoreStaffUids(remoteStaffUids.slice(0, 20));
             }
             skipNextFirestoreStorePushRef.current = true;
             setStore((prev) =>
@@ -379,9 +420,9 @@ export default function App() {
         );
 
         unsubscribers.push(
-          subscribeProducts(firebaseUser.uid, isBootstrap, (remoteProducts) => {
+          subscribeProducts(firebaseUser.uid, isBootstrap, (remoteProducts, isFromCache) => {
             if (!active) return;
-            if (remoteProducts.length > 0) {
+            if (!isFromCache || remoteProducts.length > 0) {
               skipNextFirestoreProductsPushRef.current = true;
               setProducts(remoteProducts);
             }
@@ -393,11 +434,18 @@ export default function App() {
             firebaseUser.uid,
             isBootstrap,
             syncedUser.role === 'master',
-            (remoteOrders, removedOrderIds) => {
+            (remoteOrders, removedOrderIds, isFromCache) => {
               if (!active) return;
-              if (remoteOrders.length === 0 && removedOrderIds.length === 0) return;
+              if (isFromCache && remoteOrders.length === 0 && removedOrderIds.length === 0) {
+                return;
+              }
               const removedSet = new Set(removedOrderIds);
-              removedOrderIds.forEach((id) => deletedOrderIdsRef.current.add(id));
+              removedOrderIds.forEach((id) => {
+                deletedOrderIdsRef.current.add(id);
+                pendingOrderIdsRef.current.delete(id);
+              });
+              remoteOrders.forEach((ro) => pendingOrderIdsRef.current.delete(ro.id));
+
               setOrders((prev) => {
                 const map = new Map<string, Order>();
                 for (const ro of remoteOrders) {
@@ -407,6 +455,7 @@ export default function App() {
                 }
                 for (const lo of prev) {
                   if (
+                    pendingOrderIdsRef.current.has(lo.id) &&
                     !map.has(lo.id) &&
                     !removedSet.has(lo.id) &&
                     !deletedOrderIdsRef.current.has(lo.id)
@@ -427,11 +476,18 @@ export default function App() {
             firebaseUser.uid,
             isBootstrap,
             syncedUser.role === 'master',
-            (remoteClosings, removedClosingIds) => {
+            (remoteClosings, removedClosingIds, isFromCache) => {
               if (!active) return;
-              if (remoteClosings.length === 0 && removedClosingIds.length === 0) return;
+              if (isFromCache && remoteClosings.length === 0 && removedClosingIds.length === 0) {
+                return;
+              }
               const removedSet = new Set(removedClosingIds);
-              removedClosingIds.forEach((id) => deletedClosingIdsRef.current.add(id));
+              removedClosingIds.forEach((id) => {
+                deletedClosingIdsRef.current.add(id);
+                pendingClosingIdsRef.current.delete(id);
+              });
+              remoteClosings.forEach((rc) => pendingClosingIdsRef.current.delete(rc.id));
+
               setCashierClosings((prev) => {
                 const map = new Map<string, CashierClosing>();
                 for (const rc of remoteClosings) {
@@ -441,6 +497,7 @@ export default function App() {
                 }
                 for (const lc of prev) {
                   if (
+                    pendingClosingIdsRef.current.has(lc.id) &&
                     !map.has(lc.id) &&
                     !removedSet.has(lc.id) &&
                     !deletedClosingIdsRef.current.has(lc.id)
@@ -468,7 +525,7 @@ export default function App() {
               setUsers(prioritized);
               setFirestoreStaffUids(activeIds.slice(0, 20));
               void syncActiveStaffUidsToStoreAndProducts(
-                latestStoreRef.current && firestoreOwnerUid ? firestoreOwnerUid : firebaseUser.uid,
+                firestoreOwnerUidRef.current || firebaseUser.uid,
                 activeIds
               );
             })
@@ -477,7 +534,9 @@ export default function App() {
           void seedInitialStoreAndProductsIfEmpty(
             firebaseUser.uid,
             latestStoreRef.current,
-            latestProductsRef.current
+            latestProductsRef.current,
+            latestOrdersRef.current,
+            latestClosingsRef.current
           ).catch(() => {
             if (active) {
               setSyncWarning(
@@ -659,7 +718,8 @@ export default function App() {
       const todayOrders = orders.filter((o) => getLocalDateString(o.timestamp) === localTodayStr);
       const maxOrderNum = todayOrders.reduce((max, o) => Math.max(max, o.orderNumber || 0), 0);
       const nextOrderNum = maxOrderNum + 1;
-      const orderId = `ORD-${dateStr}-${String(nextOrderNum).padStart(3, '0')}`;
+      const collisionGuard = Math.random().toString(36).slice(2, 5).toUpperCase();
+      const orderId = `ORD-${dateStr}-${String(nextOrderNum).padStart(3, '0')}-${collisionGuard}`;
 
       const newOrder: Order = {
         id: orderId,
@@ -701,6 +761,7 @@ export default function App() {
       if (currentUser?.role === 'master') {
         skipNextFirestoreProductsPushRef.current = true;
       }
+      pendingOrderIdsRef.current.add(orderId);
       setProducts(nextProducts);
       setOrders((prev) => [newOrder, ...prev]);
 
@@ -710,6 +771,7 @@ export default function App() {
           savePosOrderToFirestore(newOrder, ownerUid, firebaseUser.uid, firestoreStaffUids),
           decrementProductsStockInFirestore(stockUpdates),
         ]).catch(() => {
+          pendingOrderIdsRef.current.delete(orderId);
           setSyncWarning(
             'Transaksi tersimpan di perangkat, namun gagal disinkronkan ke cloud server.'
           );
@@ -775,14 +837,20 @@ export default function App() {
 
   // Save Cashier Closing (Tutupan Kasir) to Firestore & local state
   const handleSaveCashierClosing = async (closing: CashierClosing) => {
+    pendingClosingIdsRef.current.add(closing.id);
     if (authReady && firebaseUser) {
       const ownerUid = firestoreOwnerUid || firebaseUser.uid;
-      await saveCashierClosingToFirestore(
-        closing,
-        ownerUid,
-        firebaseUser.uid,
-        firestoreStaffUids
-      );
+      try {
+        await saveCashierClosingToFirestore(
+          closing,
+          ownerUid,
+          firebaseUser.uid,
+          firestoreStaffUids
+        );
+      } catch (err) {
+        pendingClosingIdsRef.current.delete(closing.id);
+        throw err;
+      }
     }
     setCashierClosings((prev) => [
       closing,
@@ -836,8 +904,22 @@ export default function App() {
 
   const handleConfirmLogout = () => {
     sounds.playItemBeep();
+    try {
+      localStorage.removeItem(STORAGE_KEY_ORDERS);
+      localStorage.removeItem(STORAGE_KEY_CLOSINGS);
+      localStorage.removeItem(STORAGE_KEY_PRODUCTS);
+      localStorage.removeItem(STORAGE_KEY_ACTIVE_UID);
+    } catch {
+      // ignore
+    }
+    deletedOrderIdsRef.current.clear();
+    deletedClosingIdsRef.current.clear();
+    pendingOrderIdsRef.current.clear();
+    pendingClosingIdsRef.current.clear();
     void signOutFirebase().catch(() => {});
     setCurrentUser(null);
+    setOrders([]);
+    setCashierClosings([]);
     setCart([]);
     setActiveTab('pos');
     setIsLogoutModalOpen(false);
@@ -845,12 +927,24 @@ export default function App() {
 
   // Reset demo data handler (excludes user accounts & keeps auth intact)
   const handleResetData = () => {
+    const resetOrders = getInitialOrders();
     setStore(DEFAULT_STORE_PROFILE);
     setProducts(INITIAL_PRODUCTS);
-    setOrders(getInitialOrders());
+    setOrders(resetOrders);
     setPrinterConfig(DEFAULT_PRINTER_CONFIG);
     setCart([]);
     sounds.playCashRegister();
+    if (authReady && firebaseUser && currentUser?.role === 'master') {
+      const ownerUid = firestoreOwnerUidRef.current || firebaseUser.uid;
+      void syncOrdersBatchToFirestore(
+        resetOrders,
+        ownerUid,
+        firestoreStaffUidsRef.current,
+        true
+      ).catch(() => {
+        setSyncWarning('Reset transaksi gagal disinkronkan ke cloud server.');
+      });
+    }
   };
 
   const handleImportData = (data: Record<string, unknown>) => {
@@ -861,7 +955,19 @@ export default function App() {
       setProducts(sanitizeProductList(data.products, products));
     }
     if (data.orders) {
-      setOrders(sanitizeOrderList(data.orders, orders));
+      const importedOrders = sanitizeOrderList(data.orders, orders);
+      setOrders(importedOrders);
+      if (authReady && firebaseUser && currentUser?.role === 'master') {
+        const ownerUid = firestoreOwnerUidRef.current || firebaseUser.uid;
+        void syncOrdersBatchToFirestore(
+          importedOrders,
+          ownerUid,
+          firestoreStaffUidsRef.current,
+          true
+        ).catch(() => {
+          setSyncWarning('Data transaksi backup gagal disinkronkan ke cloud server.');
+        });
+      }
     }
     if (data.printerConfig) {
       setPrinterConfig(sanitizePrinterConfig(data.printerConfig, DEFAULT_PRINTER_CONFIG));

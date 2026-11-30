@@ -79,6 +79,12 @@ export const CashierClosingView: React.FC<CashierClosingViewProps> = ({
     }
   }, [initialDate]);
   const [cashierName, setCashierName] = useState<string>(currentUser?.name || 'Kasir');
+
+  useEffect(() => {
+    if (currentUser?.name) {
+      setCashierName(currentUser.name);
+    }
+  }, [currentUser?.id, currentUser?.name]);
   const [shiftLabel, setShiftLabel] = useState<string>('Full Day');
   const [openingCashInput, setOpeningCashInput] = useState<string>('200000');
   const [cashOutInput, setCashOutInput] = useState<string>('0');

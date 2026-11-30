@@ -497,9 +497,19 @@ service cloud.firestore {
         incoming().cashierUid == existing().cashierUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        existing().status == 'completed' &&
-        incoming().status in ['cancelled', 'refunded'] &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']) &&
+        (
+          (
+            existing().status == 'completed' &&
+            incoming().status in ['cancelled', 'refunded'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])
+          ) ||
+          (
+            incoming().status == existing().status &&
+            incoming().total == existing().total &&
+            incoming().subtotal == existing().subtotal &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['staffUids', 'updatedAt'])
+          )
+        ) &&
         isAdmin();
       allow delete: if isVerifiedEmail() && isValidId(orderId) && isAdmin();
 
@@ -510,7 +520,11 @@ service cloud.firestore {
             exists(/databases/$(database)/documents/posOrders/$(orderId)) &&
             (
               get(/databases/$(database)/documents/posOrders/$(orderId)).data.ownerUid == request.auth.uid ||
-              get(/databases/$(database)/documents/posOrders/$(orderId)).data.cashierUid == request.auth.uid
+              get(/databases/$(database)/documents/posOrders/$(orderId)).data.cashierUid == request.auth.uid ||
+              (
+                get(/databases/$(database)/documents/posOrders/$(orderId)).data.staffUids is list &&
+                request.auth.uid in get(/databases/$(database)/documents/posOrders/$(orderId)).data.staffUids
+              )
             )
           )
         );
@@ -529,7 +543,19 @@ service cloud.firestore {
           isAuthorizedOperator() &&
           existsAfter(/databases/$(database)/documents/posOrders/$(orderId)) &&
           getAfter(/databases/$(database)/documents/posOrders/$(orderId)).data.cashierUid == request.auth.uid;
-        allow update: if false;
+        allow update: if isVerifiedEmail() && isValidId(orderId) && isValidId(itemId) &&
+          isValidOrderLineItem(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().orderId == existing().orderId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().cashierUid == existing().cashierUid &&
+          incoming().productId == existing().productId &&
+          incoming().unitPrice == existing().unitPrice &&
+          incoming().quantity == existing().quantity &&
+          incoming().lineTotal == existing().lineTotal &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['staffUids']) &&
+          isAdmin();
         allow delete: if isVerifiedEmail() && isValidId(orderId) && isValidId(itemId) && isAdmin();
       }
     }
@@ -565,7 +591,19 @@ service cloud.firestore {
             incoming().ownerUid == get(/databases/$(database)/documents/stores/default).data.ownerUid
           )
         );
-      allow update: if false;
+      allow update: if isVerifiedEmail() && isValidId(closingId) &&
+        isValidCashierClosing(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().cashierUid == existing().cashierUid &&
+        incoming().date == existing().date &&
+        incoming().totalSales == existing().totalSales &&
+        incoming().actualCash == existing().actualCash &&
+        incoming().expectedCash == existing().expectedCash &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['staffUids', 'updatedAt']) &&
+        isAdmin();
       allow delete: if isVerifiedEmail() && isValidId(closingId) && isAdmin();
     }
   }

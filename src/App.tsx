@@ -3,26 +3,49 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, LogOut, X } from 'lucide-react';
-import { CashierClosingView } from './components/CashierClosingView';
 import { CashierPOSView } from './components/CashierPOSView';
-import { ClosingReceiptModal } from './components/ClosingReceiptModal';
-import { DailyReportsView } from './components/DailyReportsView';
 import { LoginPage } from './components/LoginPage';
-import { LogoManagementView } from './components/LogoManagementView';
 import { Navbar } from './components/Navbar';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PaymentModal } from './components/PaymentModal';
-import { PrinterSettingsModal } from './components/PrinterSettingsModal';
-import { ProductManagementView } from './components/ProductManagementView';
-import { ReceiptEditorModal } from './components/ReceiptEditorModal';
-import { ReceiptModal } from './components/ReceiptModal';
-import { ReportReceiptModal } from './components/ReportReceiptModal';
-import { SettingsView } from './components/SettingsView';
+import { ReceiptModal, ReceiptPrintFeedback } from './components/ReceiptModal';
 import { Sidebar } from './components/Sidebar';
-import { TransactionHistoryView } from './components/TransactionHistoryView';
-import { UserManagementView } from './components/UserManagementView';
+
+const CashierClosingView = lazy(() =>
+  import('./components/CashierClosingView').then((m) => ({ default: m.CashierClosingView }))
+);
+const ClosingReceiptModal = lazy(() =>
+  import('./components/ClosingReceiptModal').then((m) => ({ default: m.ClosingReceiptModal }))
+);
+const DailyReportsView = lazy(() =>
+  import('./components/DailyReportsView').then((m) => ({ default: m.DailyReportsView }))
+);
+const LogoManagementView = lazy(() =>
+  import('./components/LogoManagementView').then((m) => ({ default: m.LogoManagementView }))
+);
+const PrinterSettingsModal = lazy(() =>
+  import('./components/PrinterSettingsModal').then((m) => ({ default: m.PrinterSettingsModal }))
+);
+const ProductManagementView = lazy(() =>
+  import('./components/ProductManagementView').then((m) => ({ default: m.ProductManagementView }))
+);
+const ReceiptEditorModal = lazy(() =>
+  import('./components/ReceiptEditorModal').then((m) => ({ default: m.ReceiptEditorModal }))
+);
+const ReportReceiptModal = lazy(() =>
+  import('./components/ReportReceiptModal').then((m) => ({ default: m.ReportReceiptModal }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const TransactionHistoryView = lazy(() =>
+  import('./components/TransactionHistoryView').then((m) => ({ default: m.TransactionHistoryView }))
+);
+const UserManagementView = lazy(() =>
+  import('./components/UserManagementView').then((m) => ({ default: m.UserManagementView }))
+);
 import {
   ActiveTab,
   AppUser,
@@ -258,6 +281,8 @@ export default function App() {
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
+  const [receiptAutoPrintFeedback, setReceiptAutoPrintFeedback] =
+    useState<ReceiptPrintFeedback | null>(null);
   const [activeReport, setActiveReport] = useState<DailySalesReport | null>(null);
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
   const [activeClosingReceipt, setActiveClosingReceipt] = useState<CashierClosing | null>(null);
@@ -794,22 +819,42 @@ export default function App() {
       setIsPaymentModalOpen(false);
 
       // Open receipt modal
+      setReceiptAutoPrintFeedback(null);
       setReceiptOrder(newOrder);
       setIsReceiptModalOpen(true);
 
-      // Auto-print to Bluetooth if requested and printer connected
-      if (details.shouldAutoPrint && printerState.isConnected) {
-        try {
-          const activeStore = latestStoreRef.current;
-          const bytes = await bluetoothPrinter.generateReceiptBytesWithLogo(
-            newOrder,
-            activeStore,
-            printerConfig
-          );
-          await bluetoothPrinter.sendRawData(bytes);
-          sounds.playThermalTick();
-        } catch {
-          // Printer print error shouldn't fail order
+      // Auto-print to Bluetooth if requested
+      if (details.shouldAutoPrint) {
+        const isPrinterReady =
+          bluetoothPrinter.getState().isConnected || (await bluetoothPrinter.ensureConnected());
+        if (isPrinterReady) {
+          try {
+            const activeStore = latestStoreRef.current;
+            const bytes = await bluetoothPrinter.generateReceiptBytesWithLogo(
+              newOrder,
+              activeStore,
+              printerConfig
+            );
+            await bluetoothPrinter.sendRawData(bytes);
+            sounds.playThermalTick();
+            setReceiptAutoPrintFeedback({
+              type: 'success',
+              message: 'Struk otomatis tercetak ke printer thermal Bluetooth!',
+            });
+          } catch (err: any) {
+            setReceiptAutoPrintFeedback({
+              type: 'error',
+              message:
+                err?.message ||
+                'Cetak otomatis Bluetooth gagal. Gunakan tombol "Bluetooth", "Cetak Kertas", atau "Simpan PDF" di bawah.',
+            });
+          }
+        } else {
+          setReceiptAutoPrintFeedback({
+            type: 'warning',
+            message:
+              'Printer Bluetooth belum tersambung. Klik "Bluetooth", "Cetak Kertas", atau "Simpan PDF" untuk mencetak struk.',
+          });
         }
       }
     } finally {
@@ -1018,7 +1063,6 @@ export default function App() {
         currentUser={currentUser}
         onLogout={handleLogout}
         onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
-        onQuickConnectBluetooth={handleQuickConnect}
         onOpenLogoManager={() => setActiveTab('logo')}
         isSidebarOpen={isSidebarOpen}
         onToggleSidebar={handleToggleSidebar}
@@ -1058,29 +1102,38 @@ export default function App() {
               // ignore
             }
           }}
+          onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
+          isPrinterConnected={printerState.isConnected}
         />
 
         <main className="flex-1 overflow-y-auto min-w-0 pb-16">
-          {activeTab === 'pos' && (
-            <CashierPOSView
-              products={products}
-              cart={cart}
-              setCart={setCart}
-              store={store}
-              customerName={customerName}
-              setCustomerName={setCustomerName}
-              tableNumber={tableNumber}
-              setTableNumber={setTableNumber}
-              orderType={orderType}
-              setOrderType={setOrderType}
-              globalDiscountPercent={globalDiscountPercent}
-              setGlobalDiscountPercent={setGlobalDiscountPercent}
-              lowStockThreshold={store.lowStockThreshold || 10}
-              onOpenPaymentModal={() => setIsPaymentModalOpen(true)}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center h-64 text-xs font-semibold text-slate-500">
+                Memuat tampilan...
+              </div>
+            }
+          >
+            {activeTab === 'pos' && (
+              <CashierPOSView
+                products={products}
+                cart={cart}
+                setCart={setCart}
+                store={store}
+                customerName={customerName}
+                setCustomerName={setCustomerName}
+                tableNumber={tableNumber}
+                setTableNumber={setTableNumber}
+                orderType={orderType}
+                setOrderType={setOrderType}
+                globalDiscountPercent={globalDiscountPercent}
+                setGlobalDiscountPercent={setGlobalDiscountPercent}
+                lowStockThreshold={store.lowStockThreshold || 10}
+                onOpenPaymentModal={() => setIsPaymentModalOpen(true)}
+              />
+            )}
 
-          {activeTab === 'closing' && (
+            {activeTab === 'closing' && (
             <CashierClosingView
               orders={orders}
               closings={cashierClosings}
@@ -1095,6 +1148,7 @@ export default function App() {
                 setIsClosingReceiptModalOpen(true);
               }}
               onSelectOrderReceipt={(order) => {
+                setReceiptAutoPrintFeedback(null);
                 setReceiptOrder(order);
                 setIsReceiptModalOpen(true);
               }}
@@ -1116,6 +1170,7 @@ export default function App() {
               onDeleteOrder={handleDeleteOrderInFirestore}
               onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
               onSelectOrderReceipt={(order) => {
+                setReceiptAutoPrintFeedback(null);
                 setReceiptOrder(order);
                 setIsReceiptModalOpen(true);
               }}
@@ -1142,6 +1197,7 @@ export default function App() {
               isMaster={isMaster}
               store={store}
               onSelectOrderReceipt={(order) => {
+                setReceiptAutoPrintFeedback(null);
                 setReceiptOrder(order);
                 setIsReceiptModalOpen(true);
               }}
@@ -1203,7 +1259,8 @@ export default function App() {
               onQuickConnectBluetooth={handleQuickConnect}
               onOpenReceiptEditor={() => setIsReceiptEditorOpen(true)}
             />
-          )}
+            )}
+          </Suspense>
         </main>
       </div>
 
@@ -1228,6 +1285,8 @@ export default function App() {
         cashierName={currentUser ? currentUser.name : 'Kasir'}
         store={store}
         printerConfig={printerConfig}
+        printerState={printerState}
+        onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
         isMaster={isMaster}
         defaultPaymentMethod="cash"
         onUpdateStore={setStore}
@@ -1238,58 +1297,69 @@ export default function App() {
       <ReceiptModal
         order={receiptOrder}
         isOpen={isReceiptModalOpen}
-        onClose={() => setIsReceiptModalOpen(false)}
+        onClose={() => {
+          setIsReceiptModalOpen(false);
+          setReceiptAutoPrintFeedback(null);
+        }}
         store={store}
         printerConfig={printerConfig}
         printerState={printerState}
         onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
         isMaster={isMaster}
         onOpenReceiptEditor={() => setIsReceiptEditorOpen(true)}
+        autoPrintFeedback={receiptAutoPrintFeedback}
       />
 
-      {/* Master Receipt Wording Editor Modal */}
-      <ReceiptEditorModal
-        isOpen={isReceiptEditorOpen}
-        onClose={() => setIsReceiptEditorOpen(false)}
-        store={store}
-        setStore={setStore}
-        printerConfig={printerConfig}
-        setPrinterConfig={setPrinterConfig}
-        previewOrder={isReceiptModalOpen ? receiptOrder : null}
-        isMaster={isMaster}
-      />
+      {/* Lazy-loaded Secondary Modals */}
+      <Suspense fallback={null}>
+        {isReceiptEditorOpen && (
+          <ReceiptEditorModal
+            isOpen={isReceiptEditorOpen}
+            onClose={() => setIsReceiptEditorOpen(false)}
+            store={store}
+            setStore={setStore}
+            printerConfig={printerConfig}
+            setPrinterConfig={setPrinterConfig}
+            previewOrder={isReceiptModalOpen ? receiptOrder : null}
+            isMaster={isMaster}
+          />
+        )}
 
-      {/* Daily Sales Report Thermal Receipt (Z-Report) Modal */}
-      <ReportReceiptModal
-        report={activeReport}
-        isOpen={isReportModalOpen}
-        onClose={() => setIsReportModalOpen(false)}
-        store={store}
-        printerConfig={printerConfig}
-        printerState={printerState}
-        onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
-      />
+        {isReportModalOpen && (
+          <ReportReceiptModal
+            report={activeReport}
+            isOpen={isReportModalOpen}
+            onClose={() => setIsReportModalOpen(false)}
+            store={store}
+            printerConfig={printerConfig}
+            printerState={printerState}
+            onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
+          />
+        )}
 
-      {/* Cashier Closing (Tutupan Kasir) Thermal Receipt Modal */}
-      <ClosingReceiptModal
-        closing={activeClosingReceipt}
-        isOpen={isClosingReceiptModalOpen}
-        onClose={() => setIsClosingReceiptModalOpen(false)}
-        store={store}
-        printerConfig={printerConfig}
-        printerState={printerState}
-        onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
-      />
+        {isClosingReceiptModalOpen && (
+          <ClosingReceiptModal
+            closing={activeClosingReceipt}
+            isOpen={isClosingReceiptModalOpen}
+            onClose={() => setIsClosingReceiptModalOpen(false)}
+            store={store}
+            printerConfig={printerConfig}
+            printerState={printerState}
+            onOpenPrinterModal={() => setIsPrinterModalOpen(true)}
+          />
+        )}
 
-      {/* Bluetooth Thermal Printer Settings Modal */}
-      <PrinterSettingsModal
-        isOpen={isPrinterModalOpen}
-        onClose={() => setIsPrinterModalOpen(false)}
-        printerConfig={printerConfig}
-        setPrinterConfig={setPrinterConfig}
-        printerState={printerState}
-        store={store}
-      />
+        {isPrinterModalOpen && (
+          <PrinterSettingsModal
+            isOpen={isPrinterModalOpen}
+            onClose={() => setIsPrinterModalOpen(false)}
+            printerConfig={printerConfig}
+            setPrinterConfig={setPrinterConfig}
+            printerState={printerState}
+            store={store}
+          />
+        )}
+      </Suspense>
 
       {/* Logout Confirmation Modal */}
       {isLogoutModalOpen && currentUser && (

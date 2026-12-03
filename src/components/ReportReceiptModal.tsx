@@ -152,7 +152,11 @@ export const ReportReceiptModal: React.FC<ReportReceiptModalProps> = ({
     setPrintSuccess(null);
 
     try {
-      if (!printerState.isConnected) {
+      let connected = bluetoothPrinter.getState().isConnected;
+      if (!connected) {
+        connected = await bluetoothPrinter.ensureConnected();
+      }
+      if (!connected) {
         const res = await bluetoothPrinter.connect();
         if (!res.success) {
           throw new Error(res.error || 'Silakan sambungkan printer Bluetooth terlebih dahulu.');
@@ -166,7 +170,8 @@ export const ReportReceiptModal: React.FC<ReportReceiptModalProps> = ({
       sounds.playThermalTick();
       setTimeout(() => setPrintSuccess(null), 4000);
     } catch (err: any) {
-      setPrintError(err.message || 'Gagal mencetak laporan ke printer Bluetooth.');
+      sounds.playError();
+      setPrintError(err?.message || 'Gagal mencetak laporan ke printer Bluetooth.');
     } finally {
       setIsPrinting(false);
     }
@@ -189,7 +194,13 @@ export const ReportReceiptModal: React.FC<ReportReceiptModalProps> = ({
   };
 
   const handleBrowserPrint = () => {
-    window.print();
+    setPrintError(null);
+    document.body.classList.add('thermal-print-active');
+    try {
+      window.print();
+    } catch {
+      setPrintError('Gagal membuka dialog cetak browser. Gunakan tombol "Simpan PDF" sebagai alternatif.');
+    }
   };
 
   const handleCopy = () => {

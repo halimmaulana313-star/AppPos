@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { jsPDF } from 'jspdf';
 import { DailySalesReport, Order, PrinterConfig, StoreProfile } from '../types/pos';
 import {
   formatDateOnly,
@@ -89,6 +88,8 @@ export async function generateOrderReceiptPDF(
     printerConfig.printStoreLogo && store.logoUrl
       ? await loadImageAsPngDataUrl(store.logoUrl)
       : null;
+
+  const { jsPDF } = await import('jspdf');
 
   // Helper to wrap long text cleanly inside a temporary doc
   const measureDoc = new jsPDF({ unit: 'mm', format: [pageWidthMm, 300] });
@@ -398,6 +399,8 @@ export async function generateDailyReportReceiptPDF(
   const marginX = is80mm ? 5 : 4;
   const baseFontSize = is80mm ? 8.2 : 7.2;
   const lineH = is80mm ? 4.1 : 3.5;
+
+  const { jsPDF } = await import('jspdf');
 
   const topCount = Math.min(report.topProducts.length, 5);
   const estHeight = Math.max(135, 125 + topCount * lineH + (report.totalServiceCharge > 0 ? lineH : 0));

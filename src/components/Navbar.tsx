@@ -4,7 +4,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { Clock, LogOut, Menu, Store } from 'lucide-react';
+import { Bluetooth, BluetoothConnected, Clock, LogOut, Menu, Store } from 'lucide-react';
 import { AppUser, PrinterConfig, StoreProfile } from '../types/pos';
 import { BluetoothPrinterState } from '../utils/bluetoothThermalPrinter';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -19,7 +19,6 @@ interface NavbarProps {
   printerState?: BluetoothPrinterState;
   printerConfig?: PrinterConfig;
   onOpenPrinterModal?: () => void;
-  onQuickConnectBluetooth?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -29,6 +28,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenLogoManager,
   isSidebarOpen = true,
   onToggleSidebar,
+  printerState,
+  printerConfig,
+  onOpenPrinterModal,
 }) => {
   const [currentTime, setCurrentTime] = useState<string>('');
   const [currentDate, setCurrentDate] = useState<string>('');
@@ -109,8 +111,38 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
           </div>
 
-          {/* Right Section: Clock, Install App, User Profile, & Logout */}
+          {/* Right Section: Printer, Clock, Install App, User Profile, & Logout */}
           <div className="flex items-center space-x-2 sm:space-x-3">
+            {onOpenPrinterModal && (
+              <button
+                type="button"
+                onClick={onOpenPrinterModal}
+                title={
+                  printerState?.isConnected
+                    ? `Printer terhubung: ${printerState.deviceName || 'Bluetooth'} (${printerConfig?.paperWidth || '58mm'})`
+                    : 'Hubungkan & atur printer struk thermal Bluetooth'
+                }
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer active:scale-95 shrink-0 ${
+                  printerState?.isConnected
+                    ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 shadow-2xs'
+                    : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                }`}
+              >
+                {printerState?.isConnected ? (
+                  <BluetoothConnected className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <Bluetooth className="w-4 h-4 text-slate-500 shrink-0" />
+                )}
+                <span className="hidden sm:inline truncate max-w-[110px]">
+                  {printerState?.isConnected
+                    ? printerState.deviceName || 'Printer Aktif'
+                    : 'Printer BT'}
+                </span>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/80 border border-slate-200 text-slate-600 hidden lg:inline">
+                  {printerConfig?.paperWidth || '58mm'}
+                </span>
+              </button>
+            )}
             <PWAInstallButton variant="navbar" />
             <div className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-900 border border-emerald-200">
               <Clock className="w-3.5 h-3.5 text-emerald-700" />

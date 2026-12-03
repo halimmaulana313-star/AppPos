@@ -46,24 +46,31 @@ export const PrinterSettingsModal: React.FC<PrinterSettingsModalProps> = ({
     setConnecting(true);
     setFeedback(null);
 
-    const res = await bluetoothPrinter.connect();
-    setConnecting(false);
-
-    if (res.success) {
-      setPrinterConfig((prev) => ({
-        ...prev,
-        connectedDeviceName: res.deviceName || 'Printer Bluetooth',
-      }));
-      setFeedback({
-        type: 'success',
-        message: `Berhasil terhubung ke "${res.deviceName || 'Printer Bluetooth'}"!`,
-      });
-      sounds.playThermalTick();
-    } else {
+    try {
+      const res = await bluetoothPrinter.connect();
+      if (res.success) {
+        setPrinterConfig((prev) => ({
+          ...prev,
+          connectedDeviceName: res.deviceName || 'Printer Bluetooth',
+        }));
+        setFeedback({
+          type: 'success',
+          message: `Berhasil terhubung ke "${res.deviceName || 'Printer Bluetooth'}"!`,
+        });
+        sounds.playThermalTick();
+      } else {
+        setFeedback({
+          type: 'error',
+          message: res.error || 'Gagal mencari perangkat printer.',
+        });
+      }
+    } catch (err: any) {
       setFeedback({
         type: 'error',
-        message: res.error || 'Gagal mencari perangkat printer.',
+        message: err?.message || 'Gagal terhubung ke printer Bluetooth.',
       });
+    } finally {
+      setConnecting(false);
     }
   };
 

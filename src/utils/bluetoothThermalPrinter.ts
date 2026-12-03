@@ -51,6 +51,7 @@ class BluetoothThermalPrinterManager {
   private device: any | null = null;
   private characteristic: any | null = null;
   private isConnecting: boolean = false;
+  private writeChain: Promise<void> = Promise.resolve();
   private stateChangeListeners: ((state: BluetoothPrinterState) => void)[] = [];
 
   constructor() {
@@ -88,6 +89,66 @@ class BluetoothThermalPrinterManager {
     this.stateChangeListeners.forEach((listener) => listener(state));
   }
 
+  private async resolveWritableCharacteristic(server: any): Promise<any | null> {
+    const pickBestChar = (characteristics: any[]): any | null => {
+      const writeWithoutResp = characteristics.find((c) => c.properties?.writeWithoutResponse);
+      if (writeWithoutResp) return writeWithoutResp;
+      return characteristics.find((c) => c.properties?.write) || null;
+    };
+
+    for (const serviceUuid of KNOWN_PRINTER_SERVICES) {
+      try {
+        const service = await server.getPrimaryService(serviceUuid);
+        const characteristics = await service.getCharacteristics();
+        const picked = pickBestChar(characteristics);
+        if (picked) return picked;
+      } catch {
+        // Continue to next service
+      }
+    }
+
+    try {
+      const services = await server.getPrimaryServices();
+      for (const service of services) {
+        try {
+          const characteristics = await service.getCharacteristics();
+          const picked = pickBestChar(characteristics);
+          if (picked) return picked;
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    return null;
+  }
+
+  /**
+   * Reconnects silently to an already-paired Bluetooth device if GATT temporarily disconnected.
+   */
+  async ensureConnected(): Promise<boolean> {
+    if (this.characteristic && this.device?.gatt?.connected) {
+      return true;
+    }
+    if (!this.device?.gatt) {
+      return false;
+    }
+    try {
+      const server = await this.device.gatt.connect();
+      const writeChar = await this.resolveWritableCharacteristic(server);
+      if (!writeChar) {
+        return false;
+      }
+      this.characteristic = writeChar;
+      this.notify();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Scan and connect to Bluetooth Thermal Printer
    */
@@ -95,7 +156,8 @@ class BluetoothThermalPrinterManager {
     if (!this.isSupported()) {
       return {
         success: false,
-        error: 'Web Bluetooth tidak didukung pada browser ini. Silakan gunakan Google Chrome di Android atau Desktop.',
+        error:
+          'Web Bluetooth tidak didukung di browser ini. Gunakan Google Chrome (Android/Desktop) atau gunakan tombol "Cetak Kertas" / "Simpan PDF".',
       };
     }
 
@@ -103,95 +165,32 @@ class BluetoothThermalPrinterManager {
       this.isConnecting = true;
       this.notify();
 
-      // Request device with printer filters and fallback to acceptAllDevices
-      let device: any = null;
-      try {
-        device = await (navigator as any).bluetooth.requestDevice({
-          filters: [
-            { namePrefix: 'MPT' },
-            { namePrefix: 'POS' },
-            { namePrefix: 'RPP' },
-            { namePrefix: 'Panda' },
-            { namePrefix: 'Thermal' },
-            { namePrefix: 'Printer' },
-            { namePrefix: 'Iware' },
-            { namePrefix: 'VSC' },
-            { namePrefix: 'Eppos' },
-            { namePrefix: 'ZJ' },
-          ],
-          optionalServices: KNOWN_PRINTER_SERVICES,
-        });
-      } catch (err: any) {
-        if (err.name === 'NotFoundError' || err.message?.includes('cancelled')) {
-          this.isConnecting = false;
-          this.notify();
-          return { success: false, error: 'Pencarian printer dibatalkan oleh pengguna.' };
-        }
-        // Fallback: accept all devices
-        device = await (navigator as any).bluetooth.requestDevice({
-          acceptAllDevices: true,
-          optionalServices: KNOWN_PRINTER_SERVICES,
-        });
-      }
+      // Accept all BLE devices with optional printer services so every brand
+      // (Xprinter, Kassen, Panda, Iware, Eppos, RPP, MTP, VSC, Rongta, Generic BT) is visible.
+      const device = await (navigator as any).bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: KNOWN_PRINTER_SERVICES,
+      });
 
       if (!device) {
         throw new Error('Tidak ada printer yang dipilih.');
       }
 
       this.device = device;
-      device.addEventListener('gattserverdisconnected', () => {
-        this.characteristic = null;
-        this.notify();
-      });
+      if (typeof device.addEventListener === 'function') {
+        device.addEventListener('gattserverdisconnected', () => {
+          this.characteristic = null;
+          this.notify();
+        });
+      }
 
-      // Connect to GATT Server
       const server = await device.gatt.connect();
-
-      // Find primary service and writable characteristic
-      let writeChar: any = null;
-
-      // Try known services first
-      for (const serviceUuid of KNOWN_PRINTER_SERVICES) {
-        try {
-          const service = await server.getPrimaryService(serviceUuid);
-          const characteristics = await service.getCharacteristics();
-          for (const char of characteristics) {
-            if (char.properties.write || char.properties.writeWithoutResponse) {
-              writeChar = char;
-              break;
-            }
-          }
-          if (writeChar) break;
-        } catch {
-          // Continue to next service
-        }
-      }
-
-      // If not found in known services, inspect all services
-      if (!writeChar) {
-        try {
-          const services = await server.getPrimaryServices();
-          for (const service of services) {
-            try {
-              const characteristics = await service.getCharacteristics();
-              for (const char of characteristics) {
-                if (char.properties.write || char.properties.writeWithoutResponse) {
-                  writeChar = char;
-                  break;
-                }
-              }
-              if (writeChar) break;
-            } catch {
-              // ignore
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
+      const writeChar = await this.resolveWritableCharacteristic(server);
 
       if (!writeChar) {
-        throw new Error('Karakteristik penulisan printer tidak ditemukan pada perangkat ini.');
+        throw new Error(
+          'Karakteristik penulisan printer tidak ditemukan. Pastikan perangkat yang dipilih adalah printer thermal Bluetooth (BLE).'
+        );
       }
 
       this.characteristic = writeChar;
@@ -205,9 +204,19 @@ class BluetoothThermalPrinterManager {
     } catch (error: any) {
       this.isConnecting = false;
       this.notify();
+      if (error?.name === 'NotFoundError' || error?.message?.includes('cancelled')) {
+        return { success: false, error: 'Pencarian printer dibatalkan oleh pengguna.' };
+      }
+      if (error?.name === 'SecurityError') {
+        return {
+          success: false,
+          error:
+            'Akses Bluetooth dibatasi pada frame ini. Buka aplikasi langsung di tab Chrome penuh atau gunakan "Cetak Kertas" / "Simpan PDF".',
+        };
+      }
       return {
         success: false,
-        error: error.message || 'Gagal terhubung ke printer Bluetooth.',
+        error: error?.message || 'Gagal terhubung ke printer Bluetooth.',
       };
     }
   }
@@ -221,27 +230,61 @@ class BluetoothThermalPrinterManager {
     this.notify();
   }
 
+  private async writeChunk(char: any, chunk: Uint8Array): Promise<void> {
+    const props = char.properties || {};
+
+    if (props.writeWithoutResponse && typeof char.writeValueWithoutResponse === 'function') {
+      try {
+        await char.writeValueWithoutResponse(chunk);
+        return;
+      } catch (err: any) {
+        if (err?.name !== 'NotSupportedError') {
+          throw err;
+        }
+      }
+    }
+
+    if (props.write && typeof char.writeValueWithResponse === 'function') {
+      await char.writeValueWithResponse(chunk);
+      return;
+    }
+
+    if (typeof char.writeValue === 'function') {
+      await char.writeValue(chunk);
+      return;
+    }
+
+    if (typeof char.writeValueWithoutResponse === 'function') {
+      await char.writeValueWithoutResponse(chunk);
+      return;
+    }
+
+    throw new Error('Printer tidak mendukung metode pengiriman data GATT.');
+  }
+
   /**
-   * Send raw byte buffer to printer in safe MTU chunks with slight delay
+   * Send raw byte buffer to printer in safe 20-byte BLE MTU chunks, serialized via queue
+   * so concurrent auto-print and manual print never trigger GATT busy errors.
    */
   async sendRawData(data: Uint8Array): Promise<boolean> {
-    if (!this.characteristic) {
-      throw new Error('Printer Bluetooth belum terhubung.');
-    }
-
-    const CHUNK_SIZE = 40; // 40 bytes per chunk is safe across all BLE thermal printers
-    const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-    for (let i = 0; i < data.length; i += CHUNK_SIZE) {
-      const chunk = data.slice(i, i + CHUNK_SIZE);
-      if (this.characteristic.writeValueWithoutResponse) {
-        await this.characteristic.writeValueWithoutResponse(chunk);
-      } else {
-        await this.characteristic.writeValue(chunk);
+    const task = this.writeChain.then(async () => {
+      const ready = await this.ensureConnected();
+      if (!ready || !this.characteristic) {
+        throw new Error('Printer Bluetooth belum terhubung.');
       }
-      await delay(20); // Small pause to prevent buffer overrun
-    }
 
+      const CHUNK_SIZE = 20; // Universal BLE 4.0 minimum ATT payload (23 - 3 bytes)
+      const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+      for (let i = 0; i < data.length; i += CHUNK_SIZE) {
+        const chunk = data.slice(i, i + CHUNK_SIZE);
+        await this.writeChunk(this.characteristic, chunk);
+        await delay(14);
+      }
+    });
+
+    this.writeChain = task.catch(() => {});
+    await task;
     return true;
   }
 

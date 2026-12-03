@@ -38,6 +38,11 @@ import {
 import { generateOrderReceiptPDF } from '../utils/receiptPdfGenerator';
 import { sounds } from '../utils/soundEffects';
 
+export interface ReceiptPrintFeedback {
+  type: 'success' | 'warning' | 'error';
+  message: string;
+}
+
 interface ReceiptModalProps {
   order: Order | null;
   isOpen: boolean;
@@ -48,6 +53,7 @@ interface ReceiptModalProps {
   onOpenPrinterModal: () => void;
   isMaster?: boolean;
   onOpenReceiptEditor?: () => void;
+  autoPrintFeedback?: ReceiptPrintFeedback | null;
 }
 
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({
@@ -60,21 +66,43 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   onOpenPrinterModal,
   isMaster = false,
   onOpenReceiptEditor,
+  autoPrintFeedback = null,
 }) => {
   const [isPrinting, setIsPrinting] = useState(false);
   const [printSuccess, setPrintSuccess] = useState<string | null>(null);
   const [printError, setPrintError] = useState<string | null>(null);
+  const [printWarning, setPrintWarning] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!isOpen || !order) return;
+    setPrintError(null);
+    setPrintSuccess(null);
+    setPrintWarning(null);
     document.body.classList.add('thermal-print-active');
     return () => {
       document.body.classList.remove('thermal-print-active');
     };
   }, [isOpen, order]);
+
+  useEffect(() => {
+    if (!isOpen || !autoPrintFeedback) return;
+    if (autoPrintFeedback.type === 'success') {
+      setPrintSuccess(autoPrintFeedback.message);
+      setPrintError(null);
+      setPrintWarning(null);
+    } else if (autoPrintFeedback.type === 'error') {
+      setPrintError(autoPrintFeedback.message);
+      setPrintSuccess(null);
+      setPrintWarning(null);
+    } else {
+      setPrintWarning(autoPrintFeedback.message);
+      setPrintError(null);
+      setPrintSuccess(null);
+    }
+  }, [isOpen, autoPrintFeedback]);
 
   if (!isOpen || !order) return null;
 
@@ -173,10 +201,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     setIsPrinting(true);
     setPrintError(null);
     setPrintSuccess(null);
+    setPrintWarning(null);
 
     try {
-      if (!printerState.isConnected) {
-        // Attempt quick connect
+      const ready = await bluetoothPrinter.ensureConnected();
+      if (!ready) {
         const res = await bluetoothPrinter.connect();
         if (!res.success) {
           throw new Error(res.error || 'Silakan sambungkan ke printer Bluetooth terlebih dahulu.');
@@ -190,7 +219,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
       sounds.playThermalTick();
       setTimeout(() => setPrintSuccess(null), 4000);
     } catch (err: any) {
-      setPrintError(err.message || 'Gagal mencetak ke printer Bluetooth.');
+      setPrintError(err?.message || 'Gagal mencetak ke printer Bluetooth.');
+      sounds.playError();
     } finally {
       setIsPrinting(false);
     }
@@ -199,6 +229,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   const handleDownloadPDF = async () => {
     setIsGeneratingPdf(true);
     setPrintError(null);
+    setPrintWarning(null);
     try {
       await generateOrderReceiptPDF(order, store, printerConfig);
       sounds.playCashRegister();
@@ -212,8 +243,50 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     }
   };
 
-  const handleBrowserPrint = () => {
-    window.print();
+  const handleBrowserPrint = async () => {
+    setPrintError(null);
+    setPrintWarning(null);
+    try {
+      document.body.classList.add('thermal-print-active');
+      const target = document.getElementById('thermal-print-target');
+      if (target) {
+        const imgs = Array.from(target.querySelectorAll('img'));
+        await Promise.all(
+          imgs.map((img) => {
+            if (img.complete) {
+              return typeof img.decode === 'function'
+                ? img.decode().catch(() => {})
+                : Promise.resolve();
+            }
+            return new Promise<void>((resolve) => {
+              const timer = window.setTimeout(resolve, 1500);
+              img.addEventListener(
+                'load',
+                () => {
+                  window.clearTimeout(timer);
+                  resolve();
+                },
+                { once: true }
+              );
+              img.addEventListener(
+                'error',
+                () => {
+                  window.clearTimeout(timer);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+          })
+        );
+      }
+      window.print();
+    } catch {
+      setPrintError(
+        'Dialog cetak browser diblokir oleh perangkat/frame. Gunakan tombol "Simpan PDF" atau "Bluetooth".'
+      );
+      sounds.playError();
+    }
   };
 
   const handleSimulatePrint = () => {
@@ -460,10 +533,27 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
             <div className="flex-1">
               <p>{printError}</p>
               <button
+                type="button"
                 onClick={onOpenPrinterModal}
-                className="mt-1 text-emerald-700 underline font-semibold hover:text-emerald-800"
+                className="mt-1 text-emerald-700 underline font-semibold hover:text-emerald-800 cursor-pointer"
               >
                 Buka Pengaturan Printer
+              </button>
+            </div>
+          </div>
+        )}
+
+        {printWarning && (
+          <div className="mx-5 mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-2.5 text-amber-900 text-xs font-medium">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <div className="flex-1">
+              <p>{printWarning}</p>
+              <button
+                type="button"
+                onClick={onOpenPrinterModal}
+                className="mt-1 text-amber-800 underline font-semibold hover:text-amber-950 cursor-pointer"
+              >
+                Sambungkan Printer Bluetooth
               </button>
             </div>
           </div>

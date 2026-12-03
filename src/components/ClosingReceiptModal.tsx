@@ -134,7 +134,8 @@ export const ClosingReceiptModal: React.FC<ClosingReceiptModalProps> = ({
     setPrintSuccess(null);
 
     try {
-      if (!printerState.isConnected) {
+      const ready = await bluetoothPrinter.ensureConnected();
+      if (!ready) {
         const res = await bluetoothPrinter.connect();
         if (!res.success) {
           throw new Error(res.error || 'Silakan sambungkan printer Bluetooth terlebih dahulu.');
@@ -150,13 +151,21 @@ export const ClosingReceiptModal: React.FC<ClosingReceiptModalProps> = ({
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal mencetak struk tutupan kasir.';
       setPrintError(msg);
+      sounds.playError();
     } finally {
       setIsPrinting(false);
     }
   };
 
   const handleBrowserPrint = () => {
-    window.print();
+    setPrintError(null);
+    try {
+      document.body.classList.add('thermal-print-active');
+      window.print();
+    } catch {
+      setPrintError('Dialog cetak browser diblokir. Gunakan tombol Cetak Bluetooth.');
+      sounds.playError();
+    }
   };
 
   const handleCopy = () => {

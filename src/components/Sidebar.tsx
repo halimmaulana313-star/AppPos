@@ -5,6 +5,7 @@
 
 import React from 'react';
 import {
+  Bluetooth,
   FileSpreadsheet,
   History,
   Lock,
@@ -24,6 +25,8 @@ interface SidebarProps {
   currentUser: AppUser | null;
   isSidebarOpen: boolean;
   setIsSidebarOpen: (open: boolean) => void;
+  onOpenPrinterModal?: () => void;
+  isPrinterConnected?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -33,6 +36,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   currentUser,
   isSidebarOpen,
   setIsSidebarOpen,
+  onOpenPrinterModal,
+  isPrinterConnected = false,
 }) => {
   const isMaster = currentUser?.role === 'master';
 
@@ -173,6 +178,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </button>
                   );
                 })}
+
+                {onOpenPrinterModal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sounds.playItemBeep();
+                      onOpenPrinterModal();
+                      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                        setIsSidebarOpen(false);
+                      }
+                    }}
+                    className="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-left transition-all group cursor-pointer active:scale-[0.98] text-slate-700 hover:bg-slate-100 hover:text-slate-900 font-medium"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-colors ${
+                          isPrinterConnected
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-slate-100 text-slate-600 group-hover:bg-slate-200 group-hover:text-emerald-700'
+                        }`}
+                      >
+                        <Bluetooth className="w-4 h-4" />
+                      </div>
+                      <div className="truncate">
+                        <div className="text-xs sm:text-sm leading-tight truncate">Printer Thermal</div>
+                        <div className="text-[10px] truncate text-slate-400">
+                          {isPrinterConnected ? 'Bluetooth terhubung' : 'Atur & sambung printer'}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        isPrinterConnected ? 'bg-emerald-500' : 'bg-slate-300'
+                      }`}
+                    />
+                  </button>
+                )}
               </div>
             </div>
 

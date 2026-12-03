@@ -7,6 +7,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import confetti from 'canvas-confetti';
 import {
   Banknote,
+  Bluetooth,
   CheckCircle2,
   CreditCard,
   Maximize2,
@@ -19,6 +20,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { CartItem, PaymentMethod, PrinterConfig, StoreProfile } from '../types/pos';
+import { BluetoothPrinterState } from '../utils/bluetoothThermalPrinter';
 import { formatNumber, formatRupiah } from '../utils/formatters';
 import { getStoreQrisImageDataUrl, optimizeQrisImageFile } from '../utils/qrCodeGenerator';
 import { sounds } from '../utils/soundEffects';
@@ -41,6 +43,8 @@ interface PaymentModalProps {
   cashierName: string;
   store: StoreProfile;
   printerConfig: PrinterConfig;
+  printerState?: BluetoothPrinterState;
+  onOpenPrinterModal?: () => void;
   isMaster?: boolean;
   defaultPaymentMethod?: PaymentMethod;
   onUpdateStore?: React.Dispatch<React.SetStateAction<StoreProfile>>;
@@ -65,6 +69,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   orderType,
   store,
   printerConfig,
+  printerState,
+  onOpenPrinterModal,
   isMaster = true,
   defaultPaymentMethod = 'cash',
   onUpdateStore,
@@ -632,8 +638,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
             </div>
           )}
 
-          {/* Options: Auto Print */}
-          <div className="pt-2 border-t border-slate-100 flex items-center justify-between">
+          {/* Options: Auto Print & Printer Quick Status */}
+          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
             <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-700">
               <input
                 type="checkbox"
@@ -644,6 +650,25 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               <Receipt className="w-4 h-4 text-emerald-600" />
               <span>Otomatis cetak struk ke printer thermal Bluetooth</span>
             </label>
+
+            {onOpenPrinterModal && (
+              <button
+                type="button"
+                onClick={onOpenPrinterModal}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                  printerState?.isConnected
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                    : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                }`}
+              >
+                <Bluetooth className="w-3.5 h-3.5" />
+                <span>
+                  {printerState?.isConnected
+                    ? `Terhubung: ${printerState.deviceName || 'BT'}`
+                    : 'Sambungkan Printer'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 

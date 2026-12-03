@@ -526,7 +526,8 @@ export default function App() {
               setFirestoreStaffUids(activeIds.slice(0, 20));
               void syncActiveStaffUidsToStoreAndProducts(
                 firestoreOwnerUidRef.current || firebaseUser.uid,
-                activeIds
+                activeIds,
+                { pruneRemoved: true }
               );
             })
           );
@@ -552,7 +553,13 @@ export default function App() {
         if (!active) return;
         setIsResolvingProfile(false);
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('auth/email-not-verified')) {
+        if (msg.includes('auth/account-deleted')) {
+          setAuthError(
+            'Akun ini telah dihapus oleh Master Toko dan tidak lagi memiliki akses. Hubungi pemilik toko jika Anda memerlukan akses kembali.'
+          );
+          setCurrentUser(null);
+          void signOutFirebase();
+        } else if (msg.includes('auth/email-not-verified')) {
           const isGoogleAccount = activeAuthUser.providerData.some(
             (p) => p.providerId === 'google.com'
           );
@@ -599,8 +606,9 @@ export default function App() {
     }
 
     const ownerUid = firestoreOwnerUid || firebaseUser.uid;
+    const isBootstrap = isBootstrapAdminUser(auth.currentUser ?? firebaseUser);
     const timer = window.setTimeout(() => {
-      void upsertStoreInFirestore(store, ownerUid, firestoreStaffUids).catch(() => {
+      void upsertStoreInFirestore(store, ownerUid, firestoreStaffUids, isBootstrap).catch(() => {
         setSyncWarning('Perubahan pengaturan toko gagal disinkronkan ke database cloud.');
       });
     }, 500);
@@ -1155,6 +1163,7 @@ export default function App() {
               setUsers={setUsers}
               currentUser={currentUser}
               isBootstrapAdmin={isBootstrap}
+              ownerUid={firestoreOwnerUid || currentUser.id}
               onStaffRegistered={(newUser) => {
                 setUsers((prev) =>
                   prev.some((u) => u.id === newUser.id) ? prev : [...prev, newUser]
@@ -1162,6 +1171,10 @@ export default function App() {
                 setFirestoreStaffUids((prev) =>
                   prev.includes(newUser.id) ? prev : [...prev, newUser.id].slice(0, 20)
                 );
+              }}
+              onStaffDeleted={(deletedUserId) => {
+                setUsers((prev) => prev.filter((u) => u.id !== deletedUserId));
+                setFirestoreStaffUids((prev) => prev.filter((id) => id !== deletedUserId));
               }}
             />
           )}

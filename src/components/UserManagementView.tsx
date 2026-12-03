@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Shield,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -26,6 +27,7 @@ import {
 import { sendPasswordResetEmail } from 'firebase/auth';
 import { auth } from '../lib/firebase';
 import {
+  deleteManagedUserByMaster,
   registerStaffAccountByMaster,
   updateManagedUserRoleOrStatus,
 } from '../lib/firestoreSync';
@@ -37,7 +39,9 @@ interface UserManagementViewProps {
   setUsers: React.Dispatch<React.SetStateAction<AppUser[]>>;
   currentUser: AppUser;
   isBootstrapAdmin: boolean;
+  ownerUid?: string;
   onStaffRegistered?: (user: AppUser) => void;
+  onStaffDeleted?: (userId: string) => void;
 }
 
 function generateTemporaryPassword(length = 10): string {
@@ -90,7 +94,9 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   setUsers,
   currentUser,
   isBootstrapAdmin,
+  ownerUid,
   onStaffRegistered,
+  onStaffDeleted,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | 'master' | 'cashier'>('all');
@@ -126,6 +132,11 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [isSendingReset, setIsSendingReset] = useState(false);
   const [resetSentInfo, setResetSentInfo] = useState<string | null>(null);
+
+  // Delete Confirmation Modal State
+  const [deletingUser, setDeletingUser] = useState<AppUser | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const [notification, setNotification] = useState<{
     type: 'warning' | 'success';
@@ -369,6 +380,82 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
     }
   };
 
+  const openDeleteModal = (user: AppUser) => {
+    if (user.id === currentUser.id) {
+      showBanner('warning', 'Anda tidak dapat menghapus akun Anda sendiri yang sedang login.');
+      return;
+    }
+    if (
+      user.role === 'master' &&
+      users.filter((u) => u.role === 'master' && u.isActive && u.id !== user.id).length === 0
+    ) {
+      showBanner('warning', 'Sistem harus memiliki setidaknya satu Akun Master / Owner yang aktif.');
+      return;
+    }
+    setDeleteError(null);
+    setDeletingUser(user);
+  };
+
+  const closeDeleteModal = () => {
+    if (isDeleting) return;
+    setDeletingUser(null);
+    setDeleteError(null);
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!deletingUser) return;
+    if (deletingUser.id === currentUser.id) {
+      setDeleteError('Anda tidak dapat menghapus akun Anda sendiri.');
+      return;
+    }
+
+    setDeleteError(null);
+    setIsDeleting(true);
+
+    const remainingActiveIds = users
+      .filter((u) => u.isActive && u.id !== deletingUser.id)
+      .map((u) => u.id);
+
+    try {
+      await deleteManagedUserByMaster(
+        deletingUser.id,
+        currentUser.id,
+        ownerUid || currentUser.id,
+        remainingActiveIds
+      );
+
+      if (onStaffDeleted) {
+        onStaffDeleted(deletingUser.id);
+      } else {
+        setUsers((prev) => prev.filter((u) => u.id !== deletingUser.id));
+      }
+
+      if (editingUser?.id === deletingUser.id) {
+        setEditingUser(null);
+      }
+
+      const deletedLabel = deletingUser.role === 'master' ? 'Owner (Master)' : 'Kasir';
+      const deletedName = deletingUser.name;
+      setDeletingUser(null);
+      sounds.playCashRegister();
+      showBanner('success', `Akun ${deletedLabel} ${deletedName} berhasil dihapus dari sistem.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('validation/cannot-delete-self')) {
+        setDeleteError('Anda tidak dapat menghapus akun Anda sendiri.');
+      } else if (msg.includes('PERMISSION_DENIED') || msg.includes('permission-denied')) {
+        setDeleteError(
+          'Akses ditolak oleh aturan keamanan server. Pastikan akun Master Anda terverifikasi.'
+        );
+      } else {
+        setDeleteError('Gagal menghapus akun dari database. Periksa koneksi internet Anda.');
+      }
+      sounds.playError();
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   const filteredUsers = users.filter((u) => {
     if (roleFilter !== 'all' && u.role !== roleFilter) return false;
     if (!searchQuery.trim()) return true;
@@ -481,7 +568,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             </span>
           </div>
           <p className="text-sm text-slate-500 mt-1">
-            Daftarkan akun kasir baru secara langsung atau atur peran & status aktif staf toko.
+            Daftarkan akun kasir atau owner baru secara langsung, atur peran, nonaktifkan, atau hapus akun staf toko.
           </p>
         </div>
 
@@ -491,7 +578,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-md shadow-emerald-600/20 transition-all active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer"
         >
           <UserPlus className="w-4 h-4 shrink-0" />
-          <span>Tambah Kasir</span>
+          <span>Tambah Kasir / Owner</span>
         </button>
       </div>
 
@@ -698,6 +785,19 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                           >
                             <Edit2 className="w-4 h-4" />
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => openDeleteModal(user)}
+                            disabled={isCurrent}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:text-slate-500 disabled:hover:bg-transparent"
+                            title={
+                              isCurrent
+                                ? 'Tidak dapat menghapus akun sendiri'
+                                : `Hapus Akun ${isMasterUser ? 'Owner (Master)' : 'Kasir'}`
+                            }
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -846,14 +946,27 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
 
               {/* Actions */}
               <div className="pt-4 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  disabled={isSendingReset || isSaving}
-                  onClick={() => void handleSendPasswordReset()}
-                  className="px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs disabled:opacity-60 cursor-pointer"
-                >
-                  {isSendingReset ? 'Mengirim...' : 'Kirim Email Reset Password'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isSendingReset || isSaving}
+                    onClick={() => void handleSendPasswordReset()}
+                    className="px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold text-xs disabled:opacity-60 cursor-pointer"
+                  >
+                    {isSendingReset ? 'Mengirim...' : 'Reset Password'}
+                  </button>
+                  {editingUser.id !== currentUser.id && (
+                    <button
+                      type="button"
+                      disabled={isSaving || isDeleting}
+                      onClick={() => openDeleteModal(editingUser)}
+                      className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-xs disabled:opacity-60 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Hapus Akun</span>
+                    </button>
+                  )}
+                </div>
                 <div className="flex items-center gap-2 ml-auto">
                   <button
                     type="button"
@@ -1090,6 +1203,98 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete User Confirmation Modal (Kasir & Owner) */}
+      {deletingUser && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95 duration-150 my-auto">
+            <div className="p-6 text-center space-y-4">
+              <div className="w-14 h-14 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto shadow-inner">
+                <Trash2 className="w-7 h-7" />
+              </div>
+
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900">
+                  Hapus Akun {deletingUser.role === 'master' ? 'Owner (Master)' : 'Kasir'}?
+                </h3>
+                <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                  {deletingUser.role === 'master'
+                    ? 'Akun Owner (Master) ini akan dihapus permanen dari daftar akses toko, hak admin dicabut, dan sesi aktifnya langsung dihentikan.'
+                    : 'Akun Kasir ini akan dihapus permanen dari daftar staf dan langsung dikeluarkan dari sesi aktif. Riwayat transaksi & laporan tetap tersimpan agar data kasir lain tetap balance.'}
+                </p>
+              </div>
+
+              {/* Target User Card */}
+              <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 text-left flex items-center gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-sm shrink-0 ${
+                    deletingUser.role === 'master'
+                      ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                      : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                  }`}
+                >
+                  {deletingUser.role === 'master' ? '👑' : deletingUser.name.charAt(0).toUpperCase()}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-xs font-bold text-slate-900 truncate">
+                      {deletingUser.name}
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.2 rounded-full ${
+                        deletingUser.role === 'master'
+                          ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                          : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                      }`}
+                    >
+                      {deletingUser.role === 'master' ? 'Master (Owner)' : 'Kasir'}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 block truncate font-mono mt-0.5">
+                    {deletingUser.email}
+                  </span>
+                </div>
+              </div>
+
+              {deleteError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs text-left flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                  <span>{deleteError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 pt-2">
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={closeDeleteModal}
+                  className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-700 font-semibold text-xs hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={() => void handleConfirmDeleteUser()}
+                  className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-md shadow-rose-600/20 transition-all active:scale-[0.98] inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {isDeleting ? (
+                    <>
+                      <div className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                      <span>Menghapus...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Ya, Hapus Akun</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

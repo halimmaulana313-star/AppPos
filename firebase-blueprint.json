@@ -96,6 +96,33 @@
       },
       "required": ["uid", "displayName", "email", "role", "isActive", "createdAt", "updatedAt"]
     },
+    "RevokedUserDoc": {
+      "title": "RevokedUserDoc",
+      "description": "Revocation marker for user accounts deleted by Master to prevent automatic profile recreation on subsequent logins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the deleted user"
+        },
+        "revokedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the Master who deleted the account"
+        },
+        "revokedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account was deleted"
+        }
+      },
+      "required": ["uid", "revokedBy", "revokedAt"]
+    },
     "StoreProfileDoc": {
       "title": "StoreProfileDoc",
       "description": "Store profile, tax/service configuration, and merchant QRIS details.",
@@ -677,6 +704,10 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "PII-protected user profile documents"
+    },
+    "/revokedUsers/{userId}": {
+      "schema": { "$ref": "#/entities/RevokedUserDoc" },
+      "description": "Revocation markers blocking deleted accounts from self-recreating profiles"
     },
     "/stores/{storeId}": {
       "schema": { "$ref": "#/entities/StoreProfileDoc" },

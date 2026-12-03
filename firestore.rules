@@ -103,6 +103,14 @@ service cloud.firestore {
         (!('lastLoginAt' in data) || data.lastLoginAt is timestamp);
     }
 
+    function isValidRevokedUserDoc(data) {
+      return data.keys().hasAll(['uid', 'revokedBy', 'revokedAt']) &&
+        data.keys().hasOnly(['uid', 'revokedBy', 'revokedAt']) &&
+        isValidId(data.uid) &&
+        isValidId(data.revokedBy) &&
+        data.revokedAt is timestamp;
+    }
+
     function isValidReceiptTexts(rt) {
       return rt is map &&
         rt.keys().hasOnly([
@@ -346,8 +354,22 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          (request.auth.uid == userId && incoming().role == 'cashier' && incoming().isActive == true) ||
-          (request.auth.uid == userId && isVerifiedBootstrapAdmin()) ||
+          (
+            request.auth.uid == userId &&
+            incoming().role == 'cashier' &&
+            incoming().isActive == true &&
+            !exists(/databases/$(database)/documents/revokedUsers/$(userId))
+          ) ||
+          (
+            request.auth.uid == userId &&
+            request.auth.token.email == 'halimmaulana133@gmail.com' &&
+            request.auth.token.email_verified == true
+          ) ||
+          (
+            request.auth.uid == userId &&
+            isVerifiedBootstrapAdmin() &&
+            !exists(/databases/$(database)/documents/revokedUsers/$(userId))
+          ) ||
           isAdmin()
         );
       allow update: if isSignedIn() && isValidId(userId) &&
@@ -370,6 +392,20 @@ service cloud.firestore {
           )
         );
       allow delete: if isVerifiedEmail() && isValidId(userId) && userId != request.auth.uid && isAdmin();
+    }
+
+    // 2b. Revoked / Deleted Users Registry (blocks deleted Auth users from auto-recreating profiles)
+    match /revokedUsers/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isVerifiedBootstrapAdmin();
+      allow create, update: if isVerifiedEmail() && isValidId(userId) &&
+        isValidRevokedUserDoc(incoming()) &&
+        incoming().uid == userId &&
+        incoming().revokedBy == request.auth.uid &&
+        incoming().revokedAt == request.time &&
+        userId != request.auth.uid &&
+        isAdmin();
+      allow delete: if isVerifiedEmail() && isValidId(userId) && isAdmin();
     }
 
     // 3. Store Profile & QRIS Configuration

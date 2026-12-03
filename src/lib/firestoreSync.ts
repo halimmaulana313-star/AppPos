@@ -9,6 +9,7 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   sendEmailVerification,
+  signInWithEmailAndPassword,
   signOut,
   updateProfile,
 } from 'firebase/auth';
@@ -132,6 +133,20 @@ export async function syncFirebaseUserProfile(firebaseUser: User): Promise<AppUs
     }
 
     if (!existingSnap.exists()) {
+      const isPrimaryOwner = email === BOOTSTRAP_ADMIN_EMAIL;
+      if (!isPrimaryOwner) {
+        try {
+          const revokedSnap = await getDoc(doc(db, 'revokedUsers', uid));
+          if (revokedSnap.exists()) {
+            throw new Error('auth/account-deleted');
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message === 'auth/account-deleted') {
+            throw err;
+          }
+        }
+      }
+
       if (!firebaseUser.emailVerified) {
         throw new Error('auth/email-not-verified');
       }
@@ -375,7 +390,8 @@ export async function seedInitialStoreAndProductsIfEmpty(
 export async function upsertStoreInFirestore(
   store: StoreProfile,
   ownerUid: string,
-  staffUids: string[] = []
+  staffUids: string[] = [],
+  exactStaffList = false
 ): Promise<void> {
   const safeOwnerUid = sanitizeFirestoreId(ownerUid, 'usr');
   const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
@@ -393,7 +409,7 @@ export async function upsertStoreInFirestore(
       ? (existingSnap.data().staffUids as string[])
       : [];
   const mergedStaff =
-    staffUids.length > 1
+    exactStaffList && staffUids.length > 0
       ? buildStaffUids(safeOwnerUid, staffUids)
       : buildStaffUids(safeOwnerUid, [...existingStaff, ...staffUids]);
 
@@ -1048,24 +1064,56 @@ export async function registerStaffAccountByMaster(
   let verificationEmailSent = false;
 
   try {
-    const credential = await createUserWithEmailAndPassword(
-      secondaryAuth,
-      cleanEmail,
-      input.password
-    );
-    newUid = sanitizeFirestoreId(credential.user.uid, 'usr');
-
-    await updateProfile(credential.user, { displayName: cleanName }).catch(() => {});
-
+    let targetAuthUser: User;
     try {
-      await sendEmailVerification(credential.user);
+      const credential = await createUserWithEmailAndPassword(
+        secondaryAuth,
+        cleanEmail,
+        input.password
+      );
+      targetAuthUser = credential.user;
+    } catch (createErr) {
+      const errCode = (createErr as { code?: string })?.code || '';
+      if (errCode === 'auth/email-already-in-use') {
+        try {
+          const recovered = await signInWithEmailAndPassword(
+            secondaryAuth,
+            cleanEmail,
+            input.password
+          );
+          targetAuthUser = recovered.user;
+        } catch {
+          throw createErr;
+        }
+      } else {
+        throw createErr;
+      }
+    }
+
+    newUid = sanitizeFirestoreId(targetAuthUser.uid, 'usr');
+
+    await updateProfile(targetAuthUser, { displayName: cleanName }).catch(() => {});
+
+    if (!targetAuthUser.emailVerified) {
+      try {
+        await sendEmailVerification(targetAuthUser);
+        verificationEmailSent = true;
+      } catch {
+        verificationEmailSent = false;
+      }
+    } else {
       verificationEmailSent = true;
-    } catch {
-      verificationEmailSent = false;
     }
   } finally {
     await signOut(secondaryAuth).catch(() => {});
     await deleteApp(secondaryApp).catch(() => {});
+  }
+
+  // Remove any prior deletion/revocation marker if account is re-registered by Master
+  try {
+    await deleteDoc(doc(db, 'revokedUsers', newUid));
+  } catch {
+    // Ignore if no prior revocation marker exists
   }
 
   const userPayload: Record<string, unknown> = {
@@ -1098,6 +1146,12 @@ export async function registerStaffAccountByMaster(
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `admins/${newUid}`);
     }
+  } else {
+    try {
+      await deleteDoc(doc(db, 'admins', newUid));
+    } catch {
+      // Ignore if admin doc does not exist
+    }
   }
 
   // Ensure default store & all products immediately include the new staff UID in staffUids
@@ -1117,13 +1171,60 @@ export async function registerStaffAccountByMaster(
   };
 }
 
+/**
+ * Deletes a Cashier or Owner (Master) user record atomically from /users and /admins,
+ * records a /revokedUsers/{uid} marker so the account cannot auto-recreate itself,
+ * and prunes the deleted UID from all store/product/order/closing staffUids lists.
+ */
+export async function deleteManagedUserByMaster(
+  targetUid: string,
+  adminUid: string,
+  ownerUid?: string,
+  remainingActiveStaffUids: string[] = []
+): Promise<void> {
+  const safeTarget = sanitizeFirestoreId(targetUid, 'usr');
+  const safeAdmin = sanitizeFirestoreId(adminUid, 'usr');
+
+  if (safeTarget === safeAdmin) {
+    throw new Error('validation/cannot-delete-self');
+  }
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'revokedUsers', safeTarget), {
+    uid: safeTarget,
+    revokedBy: safeAdmin,
+    revokedAt: serverTimestamp(),
+  });
+  batch.delete(doc(db, 'admins', safeTarget));
+  batch.delete(doc(db, 'users', safeTarget));
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${safeTarget}`);
+  }
+
+  const filteredStaff = remainingActiveStaffUids.filter((id) => id !== safeTarget);
+  await syncActiveStaffUidsToStoreAndProducts(ownerUid || safeAdmin, filteredStaff, {
+    pruneRemoved: true,
+  });
+}
+
+function staffListsDiffer(current: string[], desired: string[]): boolean {
+  if (current.length !== desired.length) return true;
+  const currentSet = new Set(current);
+  return desired.some((u) => !currentSet.has(u));
+}
+
 export async function syncActiveStaffUidsToStoreAndProducts(
   ownerUid: string,
-  staffUids: string[]
+  staffUids: string[],
+  options: { pruneRemoved?: boolean } = {}
 ): Promise<void> {
   const safeOwnerUid = sanitizeFirestoreId(ownerUid, 'usr');
   const actorUid = sanitizeFirestoreId(auth.currentUser?.uid || safeOwnerUid, 'usr');
   const isBootstrapActor = isBootstrapAdminUser(auth.currentUser);
+  const pruneRemoved = Boolean(options.pruneRemoved);
 
   try {
     const storeRef = doc(db, 'stores', DEFAULT_STORE_DOC_ID);
@@ -1136,14 +1237,10 @@ export async function syncActiveStaffUidsToStoreAndProducts(
       existingStoreStaff = Array.isArray(storeData.staffUids)
         ? (storeData.staffUids as string[])
         : [];
-      const desiredStoreStaff = buildStaffUids(resolvedOwnerUid, [
-        ...staffUids,
-        ...existingStoreStaff,
-      ]);
-      const needsStoreUpdate =
-        desiredStoreStaff.length !== existingStoreStaff.length ||
-        desiredStoreStaff.some((u, idx) => existingStoreStaff[idx] !== u);
-      if (needsStoreUpdate) {
+      const desiredStoreStaff = pruneRemoved
+        ? buildStaffUids(resolvedOwnerUid, [actorUid, ...staffUids])
+        : buildStaffUids(resolvedOwnerUid, [...staffUids, ...existingStoreStaff]);
+      if (staffListsDiffer(existingStoreStaff, desiredStoreStaff)) {
         await updateDoc(storeRef, {
           staffUids: desiredStoreStaff,
           updatedAt: serverTimestamp(),
@@ -1151,11 +1248,9 @@ export async function syncActiveStaffUidsToStoreAndProducts(
       }
     }
 
-    const desiredStaff = buildStaffUids(resolvedOwnerUid, [
-      actorUid,
-      ...staffUids,
-      ...existingStoreStaff,
-    ]);
+    const desiredStaff = pruneRemoved
+      ? buildStaffUids(resolvedOwnerUid, [actorUid, ...staffUids])
+      : buildStaffUids(resolvedOwnerUid, [actorUid, ...staffUids, ...existingStoreStaff]);
 
     // 1. Sync products staffUids
     const prodQuery = isBootstrapActor
@@ -1164,7 +1259,9 @@ export async function syncActiveStaffUidsToStoreAndProducts(
     const prodSnap = await getDocs(prodQuery);
     const productsNeedingUpdate = prodSnap.docs.filter((d) => {
       const cur = Array.isArray(d.data().staffUids) ? (d.data().staffUids as string[]) : [];
-      return desiredStaff.some((u) => !cur.includes(u));
+      return pruneRemoved
+        ? staffListsDiffer(cur, desiredStaff)
+        : desiredStaff.some((u) => !cur.includes(u));
     });
 
     for (let i = 0; i < productsNeedingUpdate.length; i += 400) {
@@ -1187,11 +1284,15 @@ export async function syncActiveStaffUidsToStoreAndProducts(
     const orderDocsNeedingUpdate = ordersSnap.docs.filter((d) => {
       const data = d.data();
       const cur = Array.isArray(data.staffUids) ? (data.staffUids as string[]) : [];
-      const target = buildStaffUids(resolvedOwnerUid, [
-        typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
-        ...desiredStaff,
-      ]);
-      return target.some((u) => !cur.includes(u));
+      const target = pruneRemoved
+        ? desiredStaff
+        : buildStaffUids(resolvedOwnerUid, [
+            typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+            ...desiredStaff,
+          ]);
+      return pruneRemoved
+        ? staffListsDiffer(cur, target)
+        : target.some((u) => !cur.includes(u));
     });
 
     for (let i = 0; i < orderDocsNeedingUpdate.length; i += 400) {
@@ -1199,10 +1300,12 @@ export async function syncActiveStaffUidsToStoreAndProducts(
       const batch = writeBatch(db);
       for (const d of chunk) {
         const data = d.data();
-        const target = buildStaffUids(resolvedOwnerUid, [
-          typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
-          ...desiredStaff,
-        ]);
+        const target = pruneRemoved
+          ? desiredStaff
+          : buildStaffUids(resolvedOwnerUid, [
+              typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+              ...desiredStaff,
+            ]);
         batch.update(d.ref, {
           staffUids: target,
           updatedAt: serverTimestamp(),
@@ -1211,19 +1314,23 @@ export async function syncActiveStaffUidsToStoreAndProducts(
       await batch.commit();
     }
 
-    // Sync items subcollections for orders that lacked staffUids
+    // Sync items subcollections for orders whose staffUids updated
     for (const orderDoc of orderDocsNeedingUpdate) {
       const orderData = orderDoc.data();
-      const target = buildStaffUids(resolvedOwnerUid, [
-        typeof orderData.cashierUid === 'string' ? orderData.cashierUid : actorUid,
-        ...desiredStaff,
-      ]);
+      const target = pruneRemoved
+        ? desiredStaff
+        : buildStaffUids(resolvedOwnerUid, [
+            typeof orderData.cashierUid === 'string' ? orderData.cashierUid : actorUid,
+            ...desiredStaff,
+          ]);
       const itemsSnap = await getDocs(collection(db, 'posOrders', orderDoc.id, 'items'));
       const itemsNeedingUpdate = itemsSnap.docs.filter((itemDoc) => {
         const cur = Array.isArray(itemDoc.data().staffUids)
           ? (itemDoc.data().staffUids as string[])
           : [];
-        return target.some((u) => !cur.includes(u));
+        return pruneRemoved
+          ? staffListsDiffer(cur, target)
+          : target.some((u) => !cur.includes(u));
       });
       for (let i = 0; i < itemsNeedingUpdate.length; i += 400) {
         const chunk = itemsNeedingUpdate.slice(i, i + 400);
@@ -1243,11 +1350,15 @@ export async function syncActiveStaffUidsToStoreAndProducts(
     const closingsNeedingUpdate = closingsSnap.docs.filter((d) => {
       const data = d.data();
       const cur = Array.isArray(data.staffUids) ? (data.staffUids as string[]) : [];
-      const target = buildStaffUids(resolvedOwnerUid, [
-        typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
-        ...desiredStaff,
-      ]);
-      return target.some((u) => !cur.includes(u));
+      const target = pruneRemoved
+        ? desiredStaff
+        : buildStaffUids(resolvedOwnerUid, [
+            typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+            ...desiredStaff,
+          ]);
+      return pruneRemoved
+        ? staffListsDiffer(cur, target)
+        : target.some((u) => !cur.includes(u));
     });
 
     for (let i = 0; i < closingsNeedingUpdate.length; i += 400) {
@@ -1255,10 +1366,12 @@ export async function syncActiveStaffUidsToStoreAndProducts(
       const batch = writeBatch(db);
       for (const d of chunk) {
         const data = d.data();
-        const target = buildStaffUids(resolvedOwnerUid, [
-          typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
-          ...desiredStaff,
-        ]);
+        const target = pruneRemoved
+          ? desiredStaff
+          : buildStaffUids(resolvedOwnerUid, [
+              typeof data.cashierUid === 'string' ? data.cashierUid : actorUid,
+              ...desiredStaff,
+            ]);
         batch.update(d.ref, {
           staffUids: target,
           updatedAt: serverTimestamp(),
